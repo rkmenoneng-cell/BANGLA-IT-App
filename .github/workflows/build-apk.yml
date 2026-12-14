@@ -1,9 +1,11 @@
 name: Auto Build APK & Release
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
+      - master
     paths-ignore:
       - '.github/workflows/**'
 
