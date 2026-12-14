@@ -103,7 +103,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.net.Uri
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.model.DrawerItemConfig
 import com.example.model.NativeToolAction
@@ -152,7 +154,9 @@ fun DynamicAppShellScreen(
 
     val viewStyle = navConfig.resolvedTabViewStyle()
     val allTabs = navConfig.bottomTabs
-    val activeTab = allTabs.getOrNull(uiState.selectedTabIndex)
+    val safeSelectedTabIndex = if (allTabs.isEmpty()) 0 else uiState.selectedTabIndex.coerceIn(0, allTabs.lastIndex)
+    val activeTab = allTabs.getOrNull(safeSelectedTabIndex)
+    val logoCacheSalt = "${config.updatedAt}_${uiState.rebootNonce}"
     val isGridLauncherVisible = viewStyle == TabViewStyle.GRID && uiState.gridOpenedTabIndex == null && allTabs.isNotEmpty()
     val isGridDetailOpen = viewStyle == TabViewStyle.GRID && uiState.gridOpenedTabIndex != null
 
@@ -288,7 +292,8 @@ fun DynamicAppShellScreen(
                                             DynamicAppLogo(
                                                 logoUrl = config.logoUrl,
                                                 size = 32.dp,
-                                                cornerRadius = 8.dp
+                                                cornerRadius = 8.dp,
+                                                cacheKeySalt = logoCacheSalt
                                             )
                                             Column {
                                                 Text(
@@ -443,11 +448,11 @@ fun DynamicAppShellScreen(
                                     modifier = Modifier.testTag("dynamic_bottom_bar")
                                 ) {
                                     visibleBottomTabs.forEachIndexed { index, tab ->
-                                        val selected = uiState.selectedTabIndex == index
+                                        val selected = safeSelectedTabIndex == index
                                         NavigationBarItem(
                                             selected = selected,
                                             onClick = { handleTabSelection(index, tab) },
-                                            icon = { DynamicTabIcon(tab = tab, selected = selected) },
+                                            icon = { DynamicTabIcon(tab = tab, selected = selected, cacheKeySalt = logoCacheSalt) },
                                             label = {
                                                 Text(
                                                     text = tab.title,
@@ -520,11 +525,11 @@ fun DynamicAppShellScreen(
                                 ) {
                                     val railTabs = if (viewStyle == TabViewStyle.SIDEBAR) allTabs else visibleBottomTabs
                                     railTabs.forEachIndexed { index, tab ->
-                                        val selected = uiState.selectedTabIndex == index
+                                        val selected = safeSelectedTabIndex == index
                                         NavigationRailItem(
                                             selected = selected,
                                             onClick = { handleTabSelection(index, tab) },
-                                            icon = { DynamicTabIcon(tab = tab, selected = selected) },
+                                            icon = { DynamicTabIcon(tab = tab, selected = selected, cacheKeySalt = logoCacheSalt) },
                                             label = {
                                                 Text(
                                                     text = tab.title,
@@ -567,14 +572,14 @@ fun DynamicAppShellScreen(
 
                                 if (showTopTabs) {
                                     SecondaryScrollableTabRow(
-                                        selectedTabIndex = uiState.selectedTabIndex.coerceIn(0, allTabs.lastIndex),
+                                        selectedTabIndex = safeSelectedTabIndex,
                                         edgePadding = 12.dp,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("dynamic_top_tab_bar")
                                     ) {
                                         allTabs.forEachIndexed { index, tab ->
-                                            val selected = uiState.selectedTabIndex == index
+                                            val selected = safeSelectedTabIndex == index
                                             Tab(
                                                 selected = selected,
                                                 onClick = { handleTabSelection(index, tab) },
@@ -585,7 +590,7 @@ fun DynamicAppShellScreen(
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 },
-                                                icon = { DynamicTabIcon(tab = tab, selected = selected) },
+                                                icon = { DynamicTabIcon(tab = tab, selected = selected, cacheKeySalt = logoCacheSalt) },
                                                 modifier = Modifier.testTag("top_tab_${tab.id}")
                                             )
                                         }
@@ -673,7 +678,8 @@ fun DynamicAppShellScreen(
         ) {
             BrandedSplashOverlay(
                 config = config,
-                isRebooting = uiState.isRebootingOverlay
+                isRebooting = uiState.isRebootingOverlay,
+                cacheKeySalt = logoCacheSalt
             )
         }
 
@@ -719,7 +725,8 @@ private fun GridLauncherDashboard(
                     DynamicAppLogo(
                         logoUrl = config.logoUrl,
                         size = 56.dp,
-                        cornerRadius = 16.dp
+                        cornerRadius = 16.dp,
+                        cacheKeySalt = config.updatedAt
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -767,7 +774,7 @@ private fun GridLauncherDashboard(
                             modifier = Modifier.size(48.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                DynamicTabIcon(tab = tab, selected = true)
+                                DynamicTabIcon(tab = tab, selected = true, cacheKeySalt = config.updatedAt)
                             }
                         }
                         if (tab.badgeText.isNotBlank()) {
@@ -822,11 +829,35 @@ private fun GridLauncherDashboard(
 }
 
 @Composable
-private fun DynamicTabIcon(tab: TabItemConfig, selected: Boolean) {
+private fun DynamicTabIcon(
+    tab: TabItemConfig,
+    selected: Boolean,
+    cacheKeySalt: String = ""
+) {
+    val context = LocalContext.current
     val iconContent: @Composable () -> Unit = {
         if (tab.iconUrl.isNotBlank()) {
+            val iconRequest = remember(tab.iconUrl, cacheKeySalt) {
+                val versioned = if (cacheKeySalt.isNotBlank()) {
+                    runCatching {
+                        Uri.parse(tab.iconUrl)
+                            .buildUpon()
+                            .appendQueryParameter("_v", cacheKeySalt)
+                            .build()
+                            .toString()
+                    }.getOrDefault(tab.iconUrl)
+                } else {
+                    tab.iconUrl
+                }
+                val cacheKey = "${tab.iconUrl}_$cacheKeySalt"
+                ImageRequest.Builder(context)
+                    .data(versioned)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
+                    .build()
+            }
             AsyncImage(
-                model = tab.iconUrl,
+                model = iconRequest,
                 contentDescription = tab.title,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -901,7 +932,8 @@ private fun DynamicDrawerSheet(
                     DynamicAppLogo(
                         logoUrl = config.logoUrl,
                         size = 56.dp,
-                        cornerRadius = 16.dp
+                        cornerRadius = 16.dp,
+                        cacheKeySalt = config.updatedAt
                     )
                     Text(
                         text = config.appName,
@@ -1065,7 +1097,8 @@ private fun DynamicDrawerSheet(
 @Composable
 private fun BrandedSplashOverlay(
     config: RemoteAppConfig,
-    isRebooting: Boolean
+    isRebooting: Boolean,
+    cacheKeySalt: String = ""
 ) {
     Box(
         modifier = Modifier
@@ -1094,7 +1127,8 @@ private fun BrandedSplashOverlay(
                     DynamicAppLogo(
                         logoUrl = config.logoUrl,
                         size = 108.dp,
-                        cornerRadius = 54.dp
+                        cornerRadius = 54.dp,
+                        cacheKeySalt = cacheKeySalt.ifBlank { config.updatedAt }
                     )
                 }
             }
@@ -1143,7 +1177,12 @@ private fun MaintenanceScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            DynamicAppLogo(logoUrl = config.logoUrl, size = 64.dp, cornerRadius = 18.dp)
+            DynamicAppLogo(
+                logoUrl = config.logoUrl,
+                size = 64.dp,
+                cornerRadius = 18.dp,
+                cacheKeySalt = config.updatedAt
+            )
             Image(
                 painter = painterResource(id = R.drawable.img_status_artwork_1797267089124),
                 contentDescription = stringResource(R.string.cd_status_illustration),

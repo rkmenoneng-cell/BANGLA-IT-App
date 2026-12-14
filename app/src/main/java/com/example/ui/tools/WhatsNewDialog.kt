@@ -74,7 +74,8 @@ fun WhatsNewDialog(
                     DynamicAppLogo(
                         logoUrl = config.logoUrl,
                         size = 54.dp,
-                        cornerRadius = 16.dp
+                        cornerRadius = 16.dp,
+                        cacheKeySalt = config.updatedAt
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Row(

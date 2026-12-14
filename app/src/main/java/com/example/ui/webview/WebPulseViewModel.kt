@@ -67,6 +67,7 @@ data class WebPulseUiState(
     val snackbarMessage: String? = null,
     val endpointTest: EndpointTestResult = EndpointTestResult(),
     val activeEmergencyPopup: EmergencyAlertConfig? = null,
+    val emergencyArrivalNonce: Int = 0,
     val unreadNotificationCount: Int = 0,
     val locationSharingEnabled: Boolean = false,
     val isCapturingLocation: Boolean = false,
@@ -83,9 +84,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<WebPulseUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
-    private var lastSpokenEmergencyId: String = ""
-    private var dismissedEmergencyId: String = ""
+    private var spokenEmergencyIds: Set<String> = emptySet()
+    private var dismissedEmergencyIds: Set<String> = emptySet()
     private var readNotificationIds: Set<String> = emptySet()
+    private var lastAutoLocationReportMillis: Long = 0L
 
     init {
         bootstrapApp()
@@ -101,8 +103,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val stored = repository.getCurrentSettings()
             val initialConfig = stored.activeConfig
-            lastSpokenEmergencyId = stored.lastSpokenEmergencyId
-            dismissedEmergencyId = stored.dismissedEmergencyId
+            spokenEmergencyIds = stored.spokenEmergencyIds
+            dismissedEmergencyIds = stored.dismissedEmergencyIds
             readNotificationIds = stored.readNotificationIds
 
             val initialUrl = initialConfig.navigation.bottomTabs.firstOrNull()?.url
@@ -131,7 +133,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
             val bootStartMs = System.currentTimeMillis()
             if (stored.remoteEndpointUrl.isNotBlank() && stored.autoSyncOnLaunch) {
-                val bootFetch = withTimeoutOrNull(2500L) {
+                val bootFetch = withTimeoutOrNull(3000L) {
                     repository.fetchRemoteConfig(
                         endpointUrl = stored.remoteEndpointUrl,
                         apiKey = stored.apiKey,
@@ -146,7 +148,12 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         config = bootFetch.config,
                         syncedMillis = now
                     )
-                    repository.saveActiveConfigAndPanels(bootFetch.config, updatedPanels, now)
+                    repository.saveActiveConfigAndPanels(
+                        config = bootFetch.config,
+                        adminPanels = updatedPanels,
+                        syncTimestamp = now,
+                        rawJson = bootFetch.rawJson
+                    )
                     val syncedUrl = bootFetch.config.navigation.bottomTabs.firstOrNull()?.url
                         ?: bootFetch.config.baseUrl
                     _uiState.update {
@@ -160,6 +167,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                     evaluateRemoteAlerts(bootFetch.config, isInitialBoot = false)
+                    maybeReportForegroundLocationSilently(bootFetch.config)
                 }
             }
 
@@ -173,6 +181,12 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun syncOnResume() {
+        val current = _uiState.value
+        if (current.isBooting || current.remoteEndpointUrl.isBlank()) return
+        syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
+    }
+
     private fun restartAutoSyncPolling() {
         pollingJob?.cancel()
         val state = _uiState.value
@@ -183,7 +197,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             while (isActive) {
                 delay(intervalSec * 1000L)
                 val latestState = _uiState.value
-                if (latestState.remoteEndpointUrl.isNotBlank()) {
+                if (latestState.remoteEndpointUrl.isNotBlank() && !latestState.isBooting) {
                     val result = repository.fetchRemoteConfig(
                         endpointUrl = latestState.remoteEndpointUrl,
                         apiKey = latestState.apiKey,
@@ -191,21 +205,33 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     )
                     if (result is FetchConfigResult.Success) {
                         val now = System.currentTimeMillis()
-                        if (result.config != latestState.activeConfig) {
-                            val updatedPanels = updatePanelMetadataInList(
-                                panels = latestState.adminPanels,
-                                panelId = latestState.activePanelId,
-                                config = result.config,
-                                syncedMillis = now
-                            )
-                            repository.saveActiveConfigAndPanels(result.config, updatedPanels, now)
-                            applyConfigAndRebootInternal(
-                                config = result.config,
+                        val previousConfig = latestState.activeConfig
+                        val hasChanged = result.config != previousConfig ||
+                            result.config.updatedAt != previousConfig.updatedAt
+                        val updatedPanels = updatePanelMetadataInList(
+                            panels = latestState.adminPanels,
+                            panelId = latestState.activePanelId,
+                            config = result.config,
+                            syncedMillis = now
+                        )
+                        repository.saveActiveConfigAndPanels(
+                            config = result.config,
+                            adminPanels = updatedPanels,
+                            syncTimestamp = now,
+                            rawJson = result.rawJson
+                        )
+                        if (hasChanged) {
+                            applyLiveRemoteUpdate(
+                                previousConfig = previousConfig,
+                                newConfig = result.config,
                                 adminPanels = updatedPanels,
                                 lastSyncMillis = now,
-                                notice = "Auto-updated from Admin Panel (v${result.config.configVersion})",
-                                showSplash = false
+                                notice = "Live update applied (v${result.config.configVersion})"
                             )
+                            if (result.config.autoSyncSeconds != previousConfig.autoSyncSeconds) {
+                                restartAutoSyncPolling()
+                                return@launch
+                            }
                         } else {
                             evaluateRemoteAlerts(result.config, isInitialBoot = false)
                         }
@@ -226,14 +252,20 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
-        // 2. Evaluate Emergency Alert: Voice speaks strictly ONCE per unique alert ID, Popup + Notification stay persistent!
+        // 2. Evaluate Emergency Alert: Voice speaks strictly ONCE per unique alert ID (tracked in SharedPreferences)
         val emergency = config.emergencyAlert
-        if (emergency.enabled && emergency.id.isNotBlank() && emergency.id != dismissedEmergencyId) {
-            _uiState.update { it.copy(activeEmergencyPopup = emergency) }
+        if (emergency.enabled && emergency.id.isNotBlank() && emergency.id !in dismissedEmergencyIds) {
+            val isNewArrival = _uiState.value.activeEmergencyPopup?.id != emergency.id
+            _uiState.update {
+                it.copy(
+                    activeEmergencyPopup = emergency,
+                    emergencyArrivalNonce = if (isNewArrival) it.emergencyArrivalNonce + 1 else it.emergencyArrivalNonce
+                )
+            }
             alertManager.postPersistentEmergencyNotification(emergency)
 
-            if (emergency.id != lastSpokenEmergencyId) {
-                lastSpokenEmergencyId = emergency.id
+            if (emergency.id !in spokenEmergencyIds) {
+                spokenEmergencyIds = spokenEmergencyIds + emergency.id
                 repository.markEmergencySpoken(emergency.id)
                 val speech = emergency.voiceText.ifBlank { "${emergency.title}. ${emergency.message}" }
                 alertManager.speakAnnouncement(speech, emergency.voiceLanguage)
@@ -256,7 +288,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         alertManager.cancelEmergencyNotification()
         viewModelScope.launch {
             if (alert.id.isNotBlank()) {
-                dismissedEmergencyId = alert.id
+                dismissedEmergencyIds = dismissedEmergencyIds + alert.id
                 repository.markEmergencyDismissed(alert.id)
             }
             _uiState.update { it.copy(activeEmergencyPopup = null) }
@@ -277,7 +309,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             updatedAt = timestamp
         )
         viewModelScope.launch {
-            lastSpokenEmergencyId = demoAlert.id
+            spokenEmergencyIds = spokenEmergencyIds + demoAlert.id
             _uiState.update { it.copy(activeEmergencyPopup = demoAlert) }
             alertManager.postPersistentEmergencyNotification(demoAlert)
             alertManager.speakAnnouncement(demoAlert.voiceText, demoAlert.voiceLanguage)
@@ -312,24 +344,74 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun onLocationAndGpsReady() {
+        val cfg = _uiState.value.activeConfig
+        if (!cfg.locationConfig.enabled || cfg.locationConfig.reportUrl.isBlank()) return
+        if (!locationCollector.hasLocationPermission() || !locationCollector.isLocationProviderEnabled()) return
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            if (now - lastAutoLocationReportMillis < 5 * 60 * 1000L) return@launch
+            val capture = locationCollector.captureCurrentLocation()
+            if (capture is LocationCaptureResult.Success) {
+                val upload = locationCollector.uploadLocationToPanel(
+                    reportUrl = cfg.locationConfig.reportUrl,
+                    apiKey = _uiState.value.apiKey,
+                    panelId = cfg.panelId,
+                    location = capture.data
+                )
+                if (upload.isSuccess) {
+                    lastAutoLocationReportMillis = now
+                    val saved = capture.data.copy(lastUploadedAtMillis = now)
+                    repository.saveCapturedLocation(saved)
+                    _uiState.update { it.copy(lastCapturedLocation = saved) }
+                }
+            }
+        }
+    }
+
+    private suspend fun maybeReportForegroundLocationSilently(config: RemoteAppConfig) {
+        val locCfg = config.locationConfig
+        if (!locCfg.enabled || locCfg.reportUrl.isBlank()) return
+        if (!locationCollector.hasLocationPermission() || !locationCollector.isLocationProviderEnabled()) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoLocationReportMillis < 5 * 60 * 1000L) return
+
+        val capture = locationCollector.captureCurrentLocation()
+        if (capture is LocationCaptureResult.Success) {
+            val upload = locationCollector.uploadLocationToPanel(
+                reportUrl = locCfg.reportUrl,
+                apiKey = _uiState.value.apiKey,
+                panelId = config.panelId,
+                location = capture.data
+            )
+            if (upload.isSuccess) {
+                lastAutoLocationReportMillis = now
+                val saved = capture.data.copy(lastUploadedAtMillis = now)
+                repository.saveCapturedLocation(saved)
+                _uiState.update { it.copy(lastCapturedLocation = saved) }
+            }
+        }
+    }
+
     fun captureCurrentLocationNow() {
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturingLocation = true) }
             when (val result = locationCollector.captureCurrentLocation()) {
                 is LocationCaptureResult.Success -> {
                     var savedData = result.data
-                    val reportUrl = _uiState.value.activeConfig.locationConfig.reportUrl
+                    val locCfg = _uiState.value.activeConfig.locationConfig
                     var statusMsg = "Location captured (${String.format(Locale.US, "%.4f", savedData.latitude)}, ${String.format(Locale.US, "%.4f", savedData.longitude)})"
 
-                    if (_uiState.value.locationSharingEnabled && reportUrl.isNotBlank()) {
+                    if (locCfg.enabled && _uiState.value.locationSharingEnabled && locCfg.reportUrl.isNotBlank()) {
                         val uploadRes = locationCollector.uploadLocationToPanel(
-                            reportUrl = reportUrl,
+                            reportUrl = locCfg.reportUrl,
                             apiKey = _uiState.value.apiKey,
                             panelId = _uiState.value.activeConfig.panelId,
                             location = savedData
                         )
                         if (uploadRes.isSuccess) {
                             savedData = savedData.copy(lastUploadedAtMillis = System.currentTimeMillis())
+                            lastAutoLocationReportMillis = System.currentTimeMillis()
                             statusMsg = uploadRes.getOrNull() ?: statusMsg
                         }
                     }
@@ -357,18 +439,24 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
     fun uploadLastLocationToPanel() {
         val loc = _uiState.value.lastCapturedLocation ?: return
-        val reportUrl = _uiState.value.activeConfig.locationConfig.reportUrl
+        val locCfg = _uiState.value.activeConfig.locationConfig
+        if (!locCfg.enabled) {
+            _uiState.update { it.copy(snackbarMessage = "Location telemetry is currently disabled from the Admin Panel.") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturingLocation = true) }
             val result = locationCollector.uploadLocationToPanel(
-                reportUrl = reportUrl,
+                reportUrl = locCfg.reportUrl,
                 apiKey = _uiState.value.apiKey,
                 panelId = _uiState.value.activeConfig.panelId,
                 location = loc
             )
             result.fold(
                 onSuccess = { msg ->
-                    val updated = loc.copy(lastUploadedAtMillis = System.currentTimeMillis())
+                    val now = System.currentTimeMillis()
+                    lastAutoLocationReportMillis = now
+                    val updated = loc.copy(lastUploadedAtMillis = now)
                     repository.saveCapturedLocation(updated)
                     _uiState.update {
                         it.copy(
@@ -392,7 +480,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
     fun syncFromRemoteServer(
         showRebootSplash: Boolean = true,
-        silentOnNoChange: Boolean = false
+        silentOnNoChange: Boolean = false,
+        clearCacheBeforeFetch: Boolean = false
     ) {
         val current = _uiState.value
         if (current.remoteEndpointUrl.isBlank()) {
@@ -408,6 +497,9 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             _uiState.update { it.copy(syncBanner = SyncBannerState.Syncing) }
+            if (clearCacheBeforeFetch) {
+                repository.clearCachedConfig()
+            }
             val result = repository.fetchRemoteConfig(
                 endpointUrl = current.remoteEndpointUrl,
                 apiKey = current.apiKey,
@@ -416,21 +508,36 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             when (result) {
                 is FetchConfigResult.Success -> {
                     val now = System.currentTimeMillis()
-                    val changed = result.config != current.activeConfig
+                    val previousConfig = _uiState.value.activeConfig
+                    val changed = result.config != previousConfig ||
+                        result.config.updatedAt != previousConfig.updatedAt
                     val updatedPanels = updatePanelMetadataInList(
-                        panels = current.adminPanels,
-                        panelId = current.activePanelId,
+                        panels = _uiState.value.adminPanels,
+                        panelId = _uiState.value.activePanelId,
                         config = result.config,
                         syncedMillis = now
                     )
-                    repository.saveActiveConfigAndPanels(result.config, updatedPanels, now)
-                    if (changed || showRebootSplash) {
+                    repository.saveActiveConfigAndPanels(
+                        config = result.config,
+                        adminPanels = updatedPanels,
+                        syncTimestamp = now,
+                        rawJson = result.rawJson
+                    )
+                    if (showRebootSplash || clearCacheBeforeFetch) {
                         applyConfigAndRebootInternal(
                             config = result.config,
                             adminPanels = updatedPanels,
                             lastSyncMillis = now,
                             notice = "Synced ${result.config.appName} v${result.config.configVersion} (${result.latencyMs}ms)",
                             showSplash = showRebootSplash
+                        )
+                    } else if (changed) {
+                        applyLiveRemoteUpdate(
+                            previousConfig = previousConfig,
+                            newConfig = result.config,
+                            adminPanels = updatedPanels,
+                            lastSyncMillis = now,
+                            notice = "Updated ${result.config.appName} v${result.config.configVersion}"
                         )
                     } else {
                         evaluateRemoteAlerts(result.config, isInitialBoot = false)
@@ -442,6 +549,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                             )
                         }
                     }
+                    maybeReportForegroundLocationSilently(result.config)
                     restartAutoSyncPolling()
                 }
                 is FetchConfigResult.Failure -> {
@@ -679,9 +787,14 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     fun triggerManualReboot() {
         val current = _uiState.value
         if (current.remoteEndpointUrl.isNotBlank()) {
-            syncFromRemoteServer(showRebootSplash = true, silentOnNoChange = false)
+            syncFromRemoteServer(
+                showRebootSplash = true,
+                silentOnNoChange = false,
+                clearCacheBeforeFetch = true
+            )
         } else {
             viewModelScope.launch {
+                repository.clearCachedConfig()
                 applyConfigAndRebootInternal(
                     config = current.activeConfig,
                     adminPanels = current.adminPanels,
@@ -691,6 +804,42 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                 )
             }
         }
+    }
+
+    private suspend fun applyLiveRemoteUpdate(
+        previousConfig: RemoteAppConfig,
+        newConfig: RemoteAppConfig,
+        adminPanels: List<AdminPanelProfile>,
+        lastSyncMillis: Long,
+        notice: String
+    ) {
+        val currentState = _uiState.value
+        val newTabs = newConfig.navigation.bottomTabs
+        val safeTabIndex = if (newTabs.isEmpty()) {
+            0
+        } else {
+            currentState.selectedTabIndex.coerceIn(0, newTabs.lastIndex)
+        }
+        val oldActiveTabUrl = previousConfig.navigation.bottomTabs.getOrNull(currentState.selectedTabIndex)?.url
+        val newActiveTabUrl = newTabs.getOrNull(safeTabIndex)?.url ?: newConfig.baseUrl
+        val urlChanged = oldActiveTabUrl != newActiveTabUrl || previousConfig.baseUrl != newConfig.baseUrl
+        val nextUrl = if (urlChanged) newActiveTabUrl else currentState.currentUrl
+        val nextGridIdx = currentState.gridOpenedTabIndex?.takeIf { it in newTabs.indices }
+
+        _uiState.update {
+            it.copy(
+                activeConfig = newConfig,
+                adminPanels = adminPanels,
+                lastSyncEpochMillis = lastSyncMillis,
+                selectedTabIndex = safeTabIndex,
+                gridOpenedTabIndex = nextGridIdx,
+                currentUrl = nextUrl,
+                currentPageTitle = newConfig.appName,
+                syncBanner = SyncBannerState.Success(notice),
+                snackbarMessage = notice
+            )
+        }
+        evaluateRemoteAlerts(newConfig, isInitialBoot = false)
     }
 
     private fun updatePanelMetadataInList(

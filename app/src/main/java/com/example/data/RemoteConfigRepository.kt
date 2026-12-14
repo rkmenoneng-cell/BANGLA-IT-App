@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -34,7 +35,8 @@ private val Context.webPulseDataStore: DataStore<Preferences> by preferencesData
 
 object DefaultControlServer {
     const val BASE_PANEL_URL = "https://banglait.net/appcon/"
-    const val CONFIG_ENDPOINT_URL = "https://banglait.net/appcon/app-config.php"
+    const val DEFAULT_TENANT_ID = "banglait_default"
+    const val CONFIG_ENDPOINT_URL = "https://banglait.net/appcon/app-config.php?tenant=$DEFAULT_TENANT_ID"
     const val LOCATION_REPORT_URL = "https://banglait.net/appcon/api/report-location.php"
     const val DEFAULT_PANEL_ID = "banglait_main"
 
@@ -43,10 +45,10 @@ object DefaultControlServer {
         panelName = "Bangla IT Control Panel",
         endpointUrl = CONFIG_ENDPOINT_URL,
         apiKey = "",
-        tenantId = "default",
+        tenantId = DEFAULT_TENANT_ID,
         cachedAppName = "Bangla IT",
         cachedLogoUrl = "",
-        cachedVersion = "3.0.0",
+        cachedVersion = "3.0.1",
         cachedTabViewStyle = "both",
         cachedTabCount = 4,
         lastSyncedMillis = 0L
@@ -57,13 +59,13 @@ data class StoredAppSettings(
     val activePanelId: String = DefaultControlServer.DEFAULT_PANEL_ID,
     val remoteEndpointUrl: String = DefaultControlServer.CONFIG_ENDPOINT_URL,
     val apiKey: String = "",
-    val tenantId: String = "default",
+    val tenantId: String = DefaultControlServer.DEFAULT_TENANT_ID,
     val autoSyncOnLaunch: Boolean = true,
     val lastSyncEpochMillis: Long = 0L,
     val activeConfig: RemoteAppConfig = RemoteAppConfig.defaultConfig(),
     val adminPanels: List<AdminPanelProfile> = listOf(DefaultControlServer.defaultPanelProfile()),
-    val lastSpokenEmergencyId: String = "",
-    val dismissedEmergencyId: String = "",
+    val spokenEmergencyIds: Set<String> = emptySet(),
+    val dismissedEmergencyIds: Set<String> = emptySet(),
     val readNotificationIds: Set<String> = emptySet(),
     val locationSharingEnabled: Boolean = false,
     val lastCapturedLocation: CapturedLocationData? = null
@@ -93,12 +95,26 @@ class RemoteConfigRepository(private val context: Context) {
     private val panelListAdapter = moshi.adapter(AdminPanelProfileList::class.java)
     private val locationAdapter = moshi.adapter(CapturedLocationData::class.java)
 
+    // Dedicated SharedPreferences for offline JSON fallback & spoken/dismissed emergency IDs
+    private val sharedPrefs: SharedPreferences = context.applicationContext.getSharedPreferences(
+        "banglait_remote_config_prefs",
+        Context.MODE_PRIVATE
+    )
+
+    // OkHttp client with disk caching strictly disabled so Save Live Config updates apply immediately
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .cache(null)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private object SpKeys {
+        const val LAST_VALID_JSON = "last_valid_config_json"
+        const val SPOKEN_EMERGENCY_IDS = "spoken_emergency_ids"
+        const val DISMISSED_EMERGENCY_IDS = "dismissed_emergency_ids"
+    }
 
     private object Keys {
         val ACTIVE_PANEL_ID = stringPreferencesKey("active_panel_id")
@@ -117,7 +133,8 @@ class RemoteConfigRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<StoredAppSettings> = context.webPulseDataStore.data.map { prefs ->
-        val cachedJson = prefs[Keys.CACHED_CONFIG_JSON]
+        val spFallbackJson = sharedPrefs.getString(SpKeys.LAST_VALID_JSON, null)
+        val cachedJson = spFallbackJson?.takeIf { it.isNotBlank() } ?: prefs[Keys.CACHED_CONFIG_JSON]
         val parsedConfig = cachedJson?.let { json ->
             runCatching { configAdapter.fromJson(json) }.getOrNull()
         }?.let { UrlValidator.sanitizeConfig(it) } ?: RemoteAppConfig.defaultConfig()
@@ -127,17 +144,20 @@ class RemoteConfigRepository(private val context: Context) {
         val parsedPanels = if (hasSavedPanelsKey) {
             panelsJson?.let { json ->
                 runCatching { panelListAdapter.fromJson(json)?.items }.getOrNull()
-            } ?: emptyList()
+            }?.map { panel -> migrateLegacyDefaultPanel(panel) } ?: emptyList()
         } else {
             listOf(DefaultControlServer.defaultPanelProfile())
         }
 
         val hasSavedEndpointKey = prefs.contains(Keys.ENDPOINT_URL)
-        val resolvedEndpoint = if (hasSavedEndpointKey) {
+        val rawEndpoint = if (hasSavedEndpointKey) {
             prefs[Keys.ENDPOINT_URL] ?: ""
         } else {
             DefaultControlServer.CONFIG_ENDPOINT_URL
         }
+        val rawTenant = prefs[Keys.TENANT_ID] ?: DefaultControlServer.DEFAULT_TENANT_ID
+        val (resolvedEndpoint, resolvedTenant) = migrateLegacyEndpointAndTenant(rawEndpoint, rawTenant)
+
         val resolvedPanelId = if (hasSavedEndpointKey) {
             prefs[Keys.ACTIVE_PANEL_ID] ?: ""
         } else {
@@ -149,21 +169,50 @@ class RemoteConfigRepository(private val context: Context) {
             runCatching { locationAdapter.fromJson(json) }.getOrNull()
         }
 
+        val spSpoken = sharedPrefs.getStringSet(SpKeys.SPOKEN_EMERGENCY_IDS, emptySet())?.toSet() ?: emptySet()
+        val legacySpoken = prefs[Keys.LAST_SPOKEN_EMERGENCY_ID].orEmpty()
+        val combinedSpoken = if (legacySpoken.isNotBlank()) spSpoken + legacySpoken else spSpoken
+
+        val spDismissed = sharedPrefs.getStringSet(SpKeys.DISMISSED_EMERGENCY_IDS, emptySet())?.toSet() ?: emptySet()
+        val legacyDismissed = prefs[Keys.DISMISSED_EMERGENCY_ID].orEmpty()
+        val combinedDismissed = if (legacyDismissed.isNotBlank()) spDismissed + legacyDismissed else spDismissed
+
         StoredAppSettings(
             activePanelId = resolvedPanelId,
             remoteEndpointUrl = resolvedEndpoint,
             apiKey = prefs[Keys.API_KEY] ?: "",
-            tenantId = prefs[Keys.TENANT_ID] ?: "default",
+            tenantId = resolvedTenant,
             autoSyncOnLaunch = prefs[Keys.AUTO_SYNC_ON_LAUNCH] ?: true,
             lastSyncEpochMillis = prefs[Keys.LAST_SYNC_MILLIS] ?: 0L,
             activeConfig = parsedConfig,
             adminPanels = parsedPanels,
-            lastSpokenEmergencyId = prefs[Keys.LAST_SPOKEN_EMERGENCY_ID] ?: "",
-            dismissedEmergencyId = prefs[Keys.DISMISSED_EMERGENCY_ID] ?: "",
+            spokenEmergencyIds = combinedSpoken,
+            dismissedEmergencyIds = combinedDismissed,
             readNotificationIds = prefs[Keys.READ_NOTIFICATION_IDS] ?: emptySet(),
             locationSharingEnabled = prefs[Keys.LOCATION_SHARING_ENABLED] ?: false,
             lastCapturedLocation = parsedLoc
         )
+    }
+
+    private fun migrateLegacyEndpointAndTenant(endpoint: String, tenant: String): Pair<String, String> {
+        val trimmedEndpoint = endpoint.trim()
+        val trimmedTenant = tenant.trim()
+        val isLegacyBanglaIt = trimmedEndpoint.equals("https://banglait.net/appcon/app-config.php", ignoreCase = true) &&
+            (trimmedTenant.isBlank() || trimmedTenant.equals("default", ignoreCase = true))
+        return if (isLegacyBanglaIt) {
+            DefaultControlServer.CONFIG_ENDPOINT_URL to DefaultControlServer.DEFAULT_TENANT_ID
+        } else {
+            trimmedEndpoint to trimmedTenant.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
+        }
+    }
+
+    private fun migrateLegacyDefaultPanel(panel: AdminPanelProfile): AdminPanelProfile {
+        val (migratedUrl, migratedTenant) = migrateLegacyEndpointAndTenant(panel.endpointUrl, panel.tenantId)
+        return if (migratedUrl != panel.endpointUrl || migratedTenant != panel.tenantId) {
+            panel.copy(endpointUrl = migratedUrl, tenantId = migratedTenant)
+        } else {
+            panel
+        }
     }
 
     suspend fun getCurrentSettings(): StoredAppSettings = settingsFlow.first()
@@ -176,11 +225,13 @@ class RemoteConfigRepository(private val context: Context) {
         autoSyncOnLaunch: Boolean,
         config: RemoteAppConfig,
         adminPanels: List<AdminPanelProfile>,
-        syncTimestamp: Long? = null
+        syncTimestamp: Long? = null,
+        rawJson: String? = null
     ) {
         val sanitized = UrlValidator.sanitizeConfig(config)
-        val encodedJson = configAdapter.toJson(sanitized)
+        val encodedJson = rawJson?.takeIf { it.isNotBlank() } ?: configAdapter.toJson(sanitized)
         val encodedPanels = panelListAdapter.toJson(AdminPanelProfileList(adminPanels))
+        sharedPrefs.edit().putString(SpKeys.LAST_VALID_JSON, encodedJson).apply()
         context.webPulseDataStore.edit { prefs ->
             prefs[Keys.ACTIVE_PANEL_ID] = panelId
             prefs[Keys.ENDPOINT_URL] = endpointUrl.trim()
@@ -198,17 +249,27 @@ class RemoteConfigRepository(private val context: Context) {
     suspend fun saveActiveConfigAndPanels(
         config: RemoteAppConfig,
         adminPanels: List<AdminPanelProfile>,
-        syncTimestamp: Long? = null
+        syncTimestamp: Long? = null,
+        rawJson: String? = null
     ) {
         val sanitized = UrlValidator.sanitizeConfig(config)
-        val encodedJson = configAdapter.toJson(sanitized)
+        val encodedJson = rawJson?.takeIf { it.isNotBlank() } ?: configAdapter.toJson(sanitized)
         val encodedPanels = panelListAdapter.toJson(AdminPanelProfileList(adminPanels))
+        sharedPrefs.edit().putString(SpKeys.LAST_VALID_JSON, encodedJson).apply()
         context.webPulseDataStore.edit { prefs ->
             prefs[Keys.CACHED_CONFIG_JSON] = encodedJson
             prefs[Keys.ADMIN_PANELS_JSON] = encodedPanels
             if (syncTimestamp != null) {
                 prefs[Keys.LAST_SYNC_MILLIS] = syncTimestamp
             }
+        }
+    }
+
+    suspend fun clearCachedConfig() {
+        sharedPrefs.edit().remove(SpKeys.LAST_VALID_JSON).apply()
+        context.webPulseDataStore.edit { prefs ->
+            prefs.remove(Keys.CACHED_CONFIG_JSON)
+            prefs[Keys.LAST_SYNC_MILLIS] = 0L
         }
     }
 
@@ -226,14 +287,24 @@ class RemoteConfigRepository(private val context: Context) {
     }
 
     suspend fun markEmergencySpoken(emergencyId: String) {
+        val cleanId = emergencyId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = sharedPrefs.getStringSet(SpKeys.SPOKEN_EMERGENCY_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        existing.add(cleanId)
+        sharedPrefs.edit().putStringSet(SpKeys.SPOKEN_EMERGENCY_IDS, existing.take(200).toSet()).apply()
         context.webPulseDataStore.edit { prefs ->
-            prefs[Keys.LAST_SPOKEN_EMERGENCY_ID] = emergencyId
+            prefs[Keys.LAST_SPOKEN_EMERGENCY_ID] = cleanId
         }
     }
 
     suspend fun markEmergencyDismissed(emergencyId: String) {
+        val cleanId = emergencyId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = sharedPrefs.getStringSet(SpKeys.DISMISSED_EMERGENCY_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        existing.add(cleanId)
+        sharedPrefs.edit().putStringSet(SpKeys.DISMISSED_EMERGENCY_IDS, existing.take(200).toSet()).apply()
         context.webPulseDataStore.edit { prefs ->
-            prefs[Keys.DISMISSED_EMERGENCY_ID] = emergencyId
+            prefs[Keys.DISMISSED_EMERGENCY_ID] = cleanId
         }
     }
 
@@ -265,16 +336,21 @@ class RemoteConfigRepository(private val context: Context) {
         val cleanUrl = UrlValidator.sanitizeWebUrl(endpointUrl)
             ?: return@withContext FetchConfigResult.Failure("Invalid PHP config URL. Use https://...")
 
-        val uriBuilder = Uri.parse(cleanUrl).buildUpon()
-        if (tenantId.isNotBlank() && Uri.parse(cleanUrl).getQueryParameter("tenant").isNullOrBlank()) {
+        val parsedUri = Uri.parse(cleanUrl)
+        val uriBuilder = parsedUri.buildUpon()
+        if (tenantId.isNotBlank() && parsedUri.getQueryParameter("tenant").isNullOrBlank()) {
             uriBuilder.appendQueryParameter("tenant", tenantId.trim())
         }
-        uriBuilder.appendQueryParameter("_wp_ts", System.currentTimeMillis().toString())
+        // Cache-busting timestamp on every live fetch
+        uriBuilder.appendQueryParameter("_t", System.currentTimeMillis().toString())
         val requestUrl = uriBuilder.build().toString()
 
         val requestBuilder = Request.Builder()
             .url(requestUrl)
             .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Cache-Control", "no-cache, no-store, must-revalidate")
+            .header("Pragma", "no-cache")
+            .header("Expires", "0")
             .header("Accept", "application/json")
             .header("X-WebPulse-Client", "android")
 

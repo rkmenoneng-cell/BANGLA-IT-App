@@ -52,10 +52,22 @@ class LocationCollector(private val context: Context) {
         return coarse || fine
     }
 
+    fun isLocationProviderEnabled(): Boolean {
+        return runCatching {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val gpsEnabled = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+            val netEnabled = runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)
+            gpsEnabled || netEnabled
+        }.getOrDefault(false)
+    }
+
     @SuppressLint("MissingPermission")
     suspend fun captureCurrentLocation(): LocationCaptureResult = withContext(Dispatchers.IO) {
         if (!hasLocationPermission()) {
             return@withContext LocationCaptureResult.Error("Location permission not granted yet.")
+        }
+        if (!isLocationProviderEnabled()) {
+            return@withContext LocationCaptureResult.Error("Device GPS / Location Services are turned OFF. Please enable Location in Settings.")
         }
 
         // Try FusedLocationProviderClient first

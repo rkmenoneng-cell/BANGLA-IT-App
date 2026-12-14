@@ -182,6 +182,13 @@ class EmergencyAlertManager(private val context: Context) {
         }
     }
 
+    fun areNotificationsEnabled(): Boolean {
+        val osEnabled = runCatching {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(true)
+        return hasNotificationPermission() && osEnabled
+    }
+
     fun shutdown() {
         runCatching {
             tts?.stop()
