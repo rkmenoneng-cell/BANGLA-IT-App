@@ -1,0 +1,6 @@
+{
+  "name": "Bangla IT",
+  "description": "Remote-controlled Bangla IT ISP & multi-panel Android app managed via https://banglait.net/appcon/ with dynamic tabs, media categories, ISP network tools, voice emergency alerts, and location check-in.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

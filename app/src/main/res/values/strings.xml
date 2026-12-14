@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Bangla IT</string>
+    <string name="studio_title">Admin Panel Hub</string>
+    <string name="studio_subtitle">Multi-Tenant PHP Hosting Sync</string>
+    <string name="action_sync_now">Sync &amp; Reboot</string>
+    <string name="action_open_studio">Open Control Studio</string>
+    <string name="action_refresh">Refresh Page</string>
+    <string name="action_share">Share Link</string>
+    <string name="action_open_menu">Open Menu</string>
+    <string name="action_close">Close</string>
+    <string name="action_back">Go Back</string>
+    <string name="action_retry">Retry Connection</string>
+    <string name="action_add_tab">Add Tab</string>
+    <string name="action_add_menu_item">Add Menu Option</string>
+    <string name="action_copy_json">Copy Live JSON</string>
+    <string name="action_copy_php">Copy PHP Server Code</string>
+    <string name="action_copy_prompt">Copy Admin Panel Prompt</string>
+    <string name="status_syncing">Syncing remote config…</string>
+    <string name="status_rebooting">Rebuilding app from server config…</string>
+    <string name="status_offline_title">Connection Interrupted</string>
+    <string name="status_offline_body">Could not load this page right now. Check your internet connection or verify the website URL in Control Studio.</string>
+    <string name="status_maintenance_title">Maintenance In Progress</string>
+    <string name="cd_app_logo">App Logo</string>
+    <string name="cd_hero_banner">Remote control visual illustration</string>
+    <string name="cd_status_illustration">Connection status illustration</string>
+    <string name="action_whats_new">What\'s New</string>
+    <string name="whats_new_title">What\'s New</string>
+    <string name="whats_new_current_updates">Current Updates</string>
+    <string name="whats_new_previous_releases">Previous Updates</string>
+    <string name="whats_new_empty">No release notes published yet from your PHP Control Panel.</string>
+</resources>
