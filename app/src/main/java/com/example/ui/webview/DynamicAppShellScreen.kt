@@ -40,11 +40,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SwitchAccount
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -113,9 +116,12 @@ import com.example.model.RemoteAppConfig
 import com.example.model.TabCategory
 import com.example.model.TabItemConfig
 import com.example.model.TabViewStyle
+import com.example.security.RoleCredentialStore
 import com.example.security.UrlValidator
 import com.example.ui.components.DynamicAppLogo
 import com.example.ui.components.DynamicIconMapper
+import com.example.ui.tools.AppUpdateAvailableBanner
+import com.example.ui.tools.SavedCredentialsDialog
 import com.example.ui.tools.WhatsNewDialog
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -133,6 +139,13 @@ fun DynamicAppShellScreen(
     onOpenTool: (String) -> Unit,
     onSyncAndReboot: () -> Unit,
     onOpenStudio: () -> Unit,
+    onOpenRoleSwitcher: () -> Unit,
+    onOpenAppUpdater: () -> Unit,
+    onDismissUpdateBanner: () -> Unit,
+    onSaveRoleCredentials: (role: String, username: String, password: String) -> Unit,
+    onClearRoleCredentials: (role: String) -> Unit,
+    onClearAllCredentials: () -> Unit,
+    onWebViewCredentialsCaptured: (role: String, username: String, password: String) -> Unit,
     onClearSnackbar: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -145,6 +158,7 @@ fun DynamicAppShellScreen(
     val webViewController = remember(uiState.rebootNonce) { WebViewController() }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showWhatsNewDialog by remember { mutableStateOf(false) }
+    var showCredentialsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
@@ -204,6 +218,9 @@ fun DynamicAppShellScreen(
         scope.launch { drawerState.close() }
         val action = item.actionType.lowercase()
         when {
+            action == "app_updater" || action == "tool_app_updater" -> onOpenAppUpdater()
+            action == "switch_role" -> onOpenRoleSwitcher()
+            action == "saved_credentials" -> showCredentialsDialog = true
             action == "whats_new" || action == "tool_whats_new" -> showWhatsNewDialog = true
             action in NativeToolAction.all -> onOpenTool(action)
             action == "webview" -> if (item.url.isNotBlank()) onNavigateUrl(item.url)
@@ -409,6 +426,43 @@ fun DynamicAppShellScreen(
                                                     },
                                                     modifier = Modifier.testTag("overflow_whats_new_button")
                                                 )
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        val updateReady = uiState.updater.updateInfo?.isUpdateAvailable == true
+                                                        val label = stringResource(R.string.action_app_updater)
+                                                        Text(if (updateReady) "$label (NEW)" else label)
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(20.dp))
+                                                    },
+                                                    onClick = {
+                                                        showOverflowMenu = false
+                                                        onOpenAppUpdater()
+                                                    },
+                                                    modifier = Modifier.testTag("overflow_app_updater_button")
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.action_switch_role)) },
+                                                    leadingIcon = {
+                                                        Icon(Icons.Filled.SwitchAccount, contentDescription = null, modifier = Modifier.size(20.dp))
+                                                    },
+                                                    onClick = {
+                                                        showOverflowMenu = false
+                                                        onOpenRoleSwitcher()
+                                                    },
+                                                    modifier = Modifier.testTag("overflow_switch_role_button")
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Saved Login Credentials") },
+                                                    leadingIcon = {
+                                                        Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(20.dp))
+                                                    },
+                                                    onClick = {
+                                                        showOverflowMenu = false
+                                                        showCredentialsDialog = true
+                                                    },
+                                                    modifier = Modifier.testTag("overflow_saved_credentials_button")
+                                                )
                                                 if (uiState.remoteEndpointUrl.isNotBlank()) {
                                                     DropdownMenuItem(
                                                         text = { Text("Sync & Reboot") },
@@ -543,6 +597,22 @@ fun DynamicAppShellScreen(
                             }
 
                             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                val availableUpdate = uiState.updater.updateInfo
+                                val updateBannerKey = availableUpdate?.let {
+                                    "${it.remoteVersionName}_${it.remoteVersionCode}"
+                                }.orEmpty()
+                                val showUpdateBanner = availableUpdate != null &&
+                                    availableUpdate.isUpdateAvailable &&
+                                    !uiState.updater.showDialog &&
+                                    (availableUpdate.forceUpdate || uiState.updater.dismissedBannerVersion != updateBannerKey)
+                                if (showUpdateBanner && availableUpdate != null) {
+                                    AppUpdateAvailableBanner(
+                                        updateInfo = availableUpdate,
+                                        onOpenUpdater = onOpenAppUpdater,
+                                        onDismissBanner = onDismissUpdateBanner
+                                    )
+                                }
+
                                 if (config.banner.enabled && config.banner.text.isNotBlank()) {
                                     val bannerBg = UrlValidator.parseHexColorOrNull(config.banner.backgroundColor)
                                         ?: MaterialTheme.colorScheme.secondary
@@ -617,6 +687,9 @@ fun DynamicAppShellScreen(
                                             webViewController = webViewController,
                                             onPageMetadataChanged = onPageMetadataChanged,
                                             onOpenStudio = onOpenStudio,
+                                            activeRole = RoleCredentialStore.normalizeRole(uiState.selectedRole),
+                                            savedCredentials = uiState.activeRoleCredentials,
+                                            onCredentialsCaptured = onWebViewCredentialsCaptured,
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .fillMaxWidth()
@@ -644,6 +717,14 @@ fun DynamicAppShellScreen(
                         DynamicDrawerSheet(
                             config = config,
                             endpointUrl = uiState.remoteEndpointUrl,
+                            selectedRole = uiState.selectedRole,
+                            activeTenantId = uiState.activeTenantId,
+                            hasActiveRoleCredentials = uiState.activeRoleCredentials.isComplete,
+                            installedVersionName = uiState.updater.installedVersionName,
+                            availableUpdateVersion = uiState.updater.updateInfo
+                                ?.takeIf { it.isUpdateAvailable }
+                                ?.remoteVersionName
+                                .orEmpty(),
                             lastSyncMillis = uiState.lastSyncEpochMillis,
                             unreadNotifications = uiState.unreadNotificationCount,
                             drawerTabs = drawerTabList,
@@ -657,6 +738,18 @@ fun DynamicAppShellScreen(
                             onOpenWhatsNew = {
                                 scope.launch { drawerState.close() }
                                 showWhatsNewDialog = true
+                            },
+                            onOpenAppUpdater = {
+                                scope.launch { drawerState.close() }
+                                onOpenAppUpdater()
+                            },
+                            onOpenRoleSwitcher = {
+                                scope.launch { drawerState.close() }
+                                onOpenRoleSwitcher()
+                            },
+                            onOpenSavedCredentials = {
+                                scope.launch { drawerState.close() }
+                                showCredentialsDialog = true
                             },
                             onOpenStudio = {
                                 scope.launch { drawerState.close() }
@@ -687,6 +780,18 @@ fun DynamicAppShellScreen(
             WhatsNewDialog(
                 config = config,
                 onDismiss = { showWhatsNewDialog = false }
+            )
+        }
+
+        if (showCredentialsDialog) {
+            SavedCredentialsDialog(
+                initialRole = RoleCredentialStore.normalizeRole(uiState.selectedRole),
+                agentCredentials = uiState.agentCredentials,
+                customerCredentials = uiState.customerCredentials,
+                onSaveCredentials = onSaveRoleCredentials,
+                onClearRoleCredentials = onClearRoleCredentials,
+                onClearAllCredentials = onClearAllCredentials,
+                onDismiss = { showCredentialsDialog = false }
             )
         }
     }
@@ -889,6 +994,11 @@ private fun DynamicTabIcon(
 private fun DynamicDrawerSheet(
     config: RemoteAppConfig,
     endpointUrl: String,
+    selectedRole: String,
+    activeTenantId: String,
+    hasActiveRoleCredentials: Boolean,
+    installedVersionName: String,
+    availableUpdateVersion: String,
     lastSyncMillis: Long,
     unreadNotifications: Int,
     drawerTabs: List<TabItemConfig>,
@@ -897,11 +1007,19 @@ private fun DynamicDrawerSheet(
     onSelectDrawerTab: (Int, TabItemConfig) -> Unit,
     onDrawerItemClick: (DrawerItemConfig) -> Unit,
     onOpenWhatsNew: () -> Unit,
+    onOpenAppUpdater: () -> Unit,
+    onOpenRoleSwitcher: () -> Unit,
+    onOpenSavedCredentials: () -> Unit,
     onOpenStudio: () -> Unit
 ) {
     val formattedSync = remember(lastSyncMillis) {
         if (lastSyncMillis <= 0L) "Default Profile"
         else SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(lastSyncMillis))
+    }
+    val roleLabel = if (RoleCredentialStore.normalizeRole(selectedRole) == RoleCredentialStore.ROLE_CUSTOMER) {
+        stringResource(R.string.role_label_customer)
+    } else {
+        stringResource(R.string.role_label_agent)
     }
 
     ModalDrawerSheet(
@@ -1063,6 +1181,92 @@ private fun DynamicDrawerSheet(
             Spacer(modifier = Modifier.height(8.dp))
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             Spacer(modifier = Modifier.height(8.dp))
+
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text(stringResource(R.string.action_app_updater))
+                        Text(
+                            text = if (availableUpdateVersion.isNotBlank()) {
+                                "New release v$availableUpdateVersion available"
+                            } else {
+                                "Installed v$installedVersionName • Check GitHub & Panel"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                selected = false,
+                badge = if (availableUpdateVersion.isNotBlank()) {
+                    { Badge { Text("NEW") } }
+                } else null,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Filled.SystemUpdate,
+                        contentDescription = stringResource(R.string.action_app_updater),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                onClick = onOpenAppUpdater,
+                modifier = Modifier
+                    .padding(NavigationDrawerItemDefaults.ItemPadding)
+                    .testTag("drawer_app_updater_button")
+            )
+
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text(stringResource(R.string.action_switch_role))
+                        Text(
+                            text = "বর্তমান: $roleLabel ($activeTenantId)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                selected = false,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Filled.SwitchAccount,
+                        contentDescription = stringResource(R.string.action_switch_role),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                },
+                onClick = onOpenRoleSwitcher,
+                modifier = Modifier
+                    .padding(NavigationDrawerItemDefaults.ItemPadding)
+                    .testTag("drawer_switch_role_button")
+            )
+
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("Saved Login Credentials")
+                        Text(
+                            text = if (hasActiveRoleCredentials) {
+                                "$roleLabel login auto-fill enabled"
+                            } else {
+                                "Manage encrypted Agent & Customer logins"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                selected = false,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = "Saved Login Credentials",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                onClick = onOpenSavedCredentials,
+                modifier = Modifier
+                    .padding(NavigationDrawerItemDefaults.ItemPadding)
+                    .testTag("drawer_saved_credentials_button")
+            )
 
             NavigationDrawerItem(
                 label = {

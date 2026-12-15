@@ -16,9 +16,11 @@ import com.example.model.NativeToolAction
 import com.example.services.EmergencyAlertManager
 import com.example.ui.studio.StudioScreen
 import com.example.ui.theme.WebPulseTheme
+import com.example.ui.tools.AppUpdaterDialog
 import com.example.ui.tools.EmergencyAlertDialog
 import com.example.ui.tools.IspToolScreen
 import com.example.ui.tools.PermissionAndGpsEnforcementHost
+import com.example.ui.tools.RoleOnboardingScreen
 import com.example.ui.webview.DynamicAppShellScreen
 import com.example.ui.webview.WebPulseViewModel
 
@@ -74,14 +76,58 @@ class MainActivity : ComponentActivity() {
                             onOpenTool = viewModel::openTool,
                             onSyncAndReboot = viewModel::triggerManualReboot,
                             onOpenStudio = viewModel::openStudio,
+                            onOpenRoleSwitcher = viewModel::openRoleSwitcher,
+                            onOpenAppUpdater = { viewModel.openAppUpdater(triggerCheck = true) },
+                            onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                            onSaveRoleCredentials = { role, user, pass ->
+                                viewModel.saveRoleCredentials(role, user, pass, showToast = true)
+                            },
+                            onClearRoleCredentials = viewModel::clearRoleCredentials,
+                            onClearAllCredentials = viewModel::clearAllCredentials,
+                            onWebViewCredentialsCaptured = { role, user, pass ->
+                                viewModel.saveRoleCredentials(role, user, pass, showToast = false)
+                            },
                             onClearSnackbar = viewModel::clearSnackbar,
                             onShowMessage = viewModel::showMessage
                         )
                     }
 
+                    // First-launch & Switch Role screen ("আপনি কি একজন গ্রাহক নাকি একজন এজেন্ট?")
+                    if (uiState.showRoleOnboarding && !uiState.isBooting) {
+                        RoleOnboardingScreen(
+                            config = uiState.activeConfig,
+                            currentRole = uiState.selectedRole,
+                            hasAgentSavedCreds = uiState.agentCredentials.isComplete,
+                            hasCustomerSavedCreds = uiState.customerCredentials.isComplete,
+                            isSwitching = uiState.isSwitchingRole,
+                            canDismiss = uiState.isRoleOnboardingDismissible,
+                            onSelectRole = viewModel::selectUserRole,
+                            onDismiss = viewModel::dismissRoleSwitcher
+                        )
+                    }
+
+                    // Hybrid App Updater dialog (GitHub Releases + Panel releaseInfo)
+                    if (uiState.updater.showDialog && !uiState.isBooting && !uiState.showRoleOnboarding) {
+                        AppUpdaterDialog(
+                            config = uiState.activeConfig,
+                            installedVersionName = uiState.updater.installedVersionName,
+                            installedVersionCode = uiState.updater.installedVersionCode,
+                            isChecking = uiState.updater.isChecking,
+                            updateInfo = uiState.updater.updateInfo,
+                            checkError = uiState.updater.checkError,
+                            downloadProgress = uiState.updater.downloadProgress,
+                            needsInstallPermissionPrompt = uiState.updater.needsInstallPermissionPrompt,
+                            onCheckNow = { viewModel.checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = true) },
+                            onUpdateNow = viewModel::startUpdateDownloadAndInstall,
+                            onOpenInstallPermissionSettings = viewModel::openInstallUnknownAppsSettings,
+                            onOpenFallbackDownloadPage = viewModel::openUpdateFallbackPage,
+                            onDismiss = viewModel::dismissAppUpdaterDialog
+                        )
+                    }
+
                     // Continuous GPS, Location Permission & Notification Compliance Enforcement
                     PermissionAndGpsEnforcementHost(
-                        isBooting = uiState.isBooting,
+                        isBooting = uiState.isBooting || uiState.showRoleOnboarding,
                         locationConfigEnabled = uiState.activeConfig.locationConfig.enabled,
                         emergencyAlertActive = uiState.activeEmergencyPopup != null,
                         resumeCheckNonce = resumeCheckNonce.intValue,
@@ -109,6 +155,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumeCheckNonce.intValue += 1
+        viewModel.retryPendingInstallIfAllowed()
         if (hasSkippedInitialResume) {
             viewModel.syncOnResume()
         } else {

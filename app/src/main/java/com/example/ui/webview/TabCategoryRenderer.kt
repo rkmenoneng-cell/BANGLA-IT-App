@@ -79,6 +79,8 @@ import coil.compose.SubcomposeAsyncImage
 import com.example.model.RemoteAppConfig
 import com.example.model.TabCategory
 import com.example.model.TabItemConfig
+import com.example.security.RoleCredentialStore
+import com.example.security.SavedRoleCredentials
 import com.example.security.UrlValidator
 import com.example.ui.components.DynamicIconMapper
 import kotlinx.coroutines.delay
@@ -93,6 +95,9 @@ fun TabCategoryRenderer(
     webViewController: WebViewController,
     onPageMetadataChanged: (url: String, title: String) -> Unit,
     onOpenStudio: () -> Unit,
+    activeRole: String = RoleCredentialStore.ROLE_AGENT,
+    savedCredentials: SavedRoleCredentials = SavedRoleCredentials(RoleCredentialStore.ROLE_AGENT),
+    onCredentialsCaptured: (role: String, username: String, password: String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val category = activeTab?.resolvedCategory() ?: TabCategory.WEBVIEW
@@ -110,6 +115,9 @@ fun TabCategoryRenderer(
             webViewController = webViewController,
             onPageMetadataChanged = onPageMetadataChanged,
             onOpenStudio = onOpenStudio,
+            activeRole = activeRole,
+            savedCredentials = savedCredentials,
+            onCredentialsCaptured = onCredentialsCaptured,
             modifier = modifier
         )
 
@@ -128,6 +136,9 @@ fun TabCategoryRenderer(
             webViewController = webViewController,
             onPageMetadataChanged = onPageMetadataChanged,
             onOpenStudio = onOpenStudio,
+            activeRole = activeRole,
+            savedCredentials = savedCredentials,
+            onCredentialsCaptured = onCredentialsCaptured,
             modifier = modifier
         )
 
@@ -153,6 +164,9 @@ fun TabCategoryRenderer(
             controller = webViewController,
             onPageMetadataChanged = onPageMetadataChanged,
             onOpenStudio = onOpenStudio,
+            activeRole = activeRole,
+            savedCredentials = savedCredentials,
+            onCredentialsCaptured = onCredentialsCaptured,
             modifier = modifier
         )
     }
@@ -177,6 +191,9 @@ private fun NativeVideoPlayerTab(
     webViewController: WebViewController,
     onPageMetadataChanged: (String, String) -> Unit,
     onOpenStudio: () -> Unit,
+    activeRole: String,
+    savedCredentials: SavedRoleCredentials,
+    onCredentialsCaptured: (String, String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val safeUrl = UrlValidator.sanitizeWebUrl(streamUrl)
@@ -193,6 +210,9 @@ private fun NativeVideoPlayerTab(
             controller = webViewController,
             onPageMetadataChanged = onPageMetadataChanged,
             onOpenStudio = onOpenStudio,
+            activeRole = activeRole,
+            savedCredentials = savedCredentials,
+            onCredentialsCaptured = onCredentialsCaptured,
             modifier = modifier
         )
         return
@@ -692,6 +712,9 @@ private fun PdfDocumentTab(
     webViewController: WebViewController,
     onPageMetadataChanged: (String, String) -> Unit,
     onOpenStudio: () -> Unit,
+    activeRole: String,
+    savedCredentials: SavedRoleCredentials,
+    onCredentialsCaptured: (String, String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -745,6 +768,9 @@ private fun PdfDocumentTab(
             controller = webViewController,
             onPageMetadataChanged = onPageMetadataChanged,
             onOpenStudio = onOpenStudio,
+            activeRole = activeRole,
+            savedCredentials = savedCredentials,
+            onCredentialsCaptured = onCredentialsCaptured,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()

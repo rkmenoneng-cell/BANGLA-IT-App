@@ -35,17 +35,35 @@ private val Context.webPulseDataStore: DataStore<Preferences> by preferencesData
 
 object DefaultControlServer {
     const val BASE_PANEL_URL = "https://banglait.net/appcon/"
+    const val CONFIG_BASE_URL = "https://banglait.net/appcon/app-config.php"
     const val DEFAULT_TENANT_ID = "banglait_default"
-    const val CONFIG_ENDPOINT_URL = "https://banglait.net/appcon/app-config.php?tenant=$DEFAULT_TENANT_ID"
+    const val CUSTOMER_TENANT_ID = "banglait_customer"
+    const val CONFIG_ENDPOINT_URL = "$CONFIG_BASE_URL?tenant=$DEFAULT_TENANT_ID"
     const val LOCATION_REPORT_URL = "https://banglait.net/appcon/api/report-location.php"
     const val DEFAULT_PANEL_ID = "banglait_main"
 
-    fun defaultPanelProfile(): AdminPanelProfile = AdminPanelProfile(
+    fun buildTenantEndpointUrl(baseEndpointUrl: String, tenantId: String): String {
+        val cleanTenant = tenantId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { DEFAULT_TENANT_ID }
+        val cleanBase = UrlValidator.sanitizeWebUrl(baseEndpointUrl) ?: CONFIG_BASE_URL
+        val parsed = Uri.parse(cleanBase)
+        val builder = parsed.buildUpon().clearQuery()
+        for (param in parsed.queryParameterNames) {
+            if (!param.equals("tenant", ignoreCase = true) && !param.equals("_t", ignoreCase = true)) {
+                parsed.getQueryParameter(param)?.let { value ->
+                    builder.appendQueryParameter(param, value)
+                }
+            }
+        }
+        builder.appendQueryParameter("tenant", cleanTenant)
+        return builder.build().toString()
+    }
+
+    fun defaultPanelProfile(tenantId: String = DEFAULT_TENANT_ID): AdminPanelProfile = AdminPanelProfile(
         id = DEFAULT_PANEL_ID,
         panelName = "Bangla IT Control Panel",
-        endpointUrl = CONFIG_ENDPOINT_URL,
+        endpointUrl = buildTenantEndpointUrl(CONFIG_BASE_URL, tenantId),
         apiKey = "",
-        tenantId = DEFAULT_TENANT_ID,
+        tenantId = tenantId,
         cachedAppName = "Bangla IT",
         cachedLogoUrl = "",
         cachedVersion = "3.0.1",
@@ -60,6 +78,8 @@ data class StoredAppSettings(
     val remoteEndpointUrl: String = DefaultControlServer.CONFIG_ENDPOINT_URL,
     val apiKey: String = "",
     val tenantId: String = DefaultControlServer.DEFAULT_TENANT_ID,
+    val selectedRole: String = "",
+    val activeTenantId: String = DefaultControlServer.DEFAULT_TENANT_ID,
     val autoSyncOnLaunch: Boolean = true,
     val lastSyncEpochMillis: Long = 0L,
     val activeConfig: RemoteAppConfig = RemoteAppConfig.defaultConfig(),
@@ -114,6 +134,8 @@ class RemoteConfigRepository(private val context: Context) {
         const val LAST_VALID_JSON = "last_valid_config_json"
         const val SPOKEN_EMERGENCY_IDS = "spoken_emergency_ids"
         const val DISMISSED_EMERGENCY_IDS = "dismissed_emergency_ids"
+        const val SELECTED_ROLE = "selected_role"
+        const val ACTIVE_TENANT_ID = "active_tenant_id"
     }
 
     private object Keys {
@@ -177,11 +199,22 @@ class RemoteConfigRepository(private val context: Context) {
         val legacyDismissed = prefs[Keys.DISMISSED_EMERGENCY_ID].orEmpty()
         val combinedDismissed = if (legacyDismissed.isNotBlank()) spDismissed + legacyDismissed else spDismissed
 
+        val spSelectedRole = sharedPrefs.getString(SpKeys.SELECTED_ROLE, "")?.trim().orEmpty()
+        val spActiveTenant = sharedPrefs.getString(SpKeys.ACTIVE_TENANT_ID, "")?.trim().orEmpty()
+        val effectiveTenant = spActiveTenant.ifBlank { resolvedTenant }
+        val effectiveEndpoint = if (spActiveTenant.isNotBlank() && resolvedEndpoint.isNotBlank()) {
+            DefaultControlServer.buildTenantEndpointUrl(resolvedEndpoint, spActiveTenant)
+        } else {
+            resolvedEndpoint
+        }
+
         StoredAppSettings(
             activePanelId = resolvedPanelId,
-            remoteEndpointUrl = resolvedEndpoint,
+            remoteEndpointUrl = effectiveEndpoint,
             apiKey = prefs[Keys.API_KEY] ?: "",
-            tenantId = resolvedTenant,
+            tenantId = effectiveTenant,
+            selectedRole = spSelectedRole,
+            activeTenantId = effectiveTenant,
             autoSyncOnLaunch = prefs[Keys.AUTO_SYNC_ON_LAUNCH] ?: true,
             lastSyncEpochMillis = prefs[Keys.LAST_SYNC_MILLIS] ?: 0L,
             activeConfig = parsedConfig,
@@ -265,6 +298,27 @@ class RemoteConfigRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveSelectedRoleAndTenant(
+        role: String,
+        tenantId: String,
+        endpointUrl: String,
+        adminPanels: List<AdminPanelProfile>
+    ) {
+        val cleanRole = role.trim().lowercase()
+        val cleanTenant = tenantId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
+        val updatedEndpoint = DefaultControlServer.buildTenantEndpointUrl(endpointUrl, cleanTenant)
+        val encodedPanels = panelListAdapter.toJson(AdminPanelProfileList(adminPanels))
+        sharedPrefs.edit()
+            .putString(SpKeys.SELECTED_ROLE, cleanRole)
+            .putString(SpKeys.ACTIVE_TENANT_ID, cleanTenant)
+            .apply()
+        context.webPulseDataStore.edit { prefs ->
+            prefs[Keys.TENANT_ID] = cleanTenant
+            prefs[Keys.ENDPOINT_URL] = updatedEndpoint
+            prefs[Keys.ADMIN_PANELS_JSON] = encodedPanels
+        }
+    }
+
     suspend fun clearCachedConfig() {
         sharedPrefs.edit().remove(SpKeys.LAST_VALID_JSON).apply()
         context.webPulseDataStore.edit { prefs ->
@@ -336,11 +390,12 @@ class RemoteConfigRepository(private val context: Context) {
         val cleanUrl = UrlValidator.sanitizeWebUrl(endpointUrl)
             ?: return@withContext FetchConfigResult.Failure("Invalid PHP config URL. Use https://...")
 
-        val parsedUri = Uri.parse(cleanUrl)
-        val uriBuilder = parsedUri.buildUpon()
-        if (tenantId.isNotBlank() && parsedUri.getQueryParameter("tenant").isNullOrBlank()) {
-            uriBuilder.appendQueryParameter("tenant", tenantId.trim())
+        val baseRequestUrl = if (tenantId.isNotBlank()) {
+            DefaultControlServer.buildTenantEndpointUrl(cleanUrl, tenantId)
+        } else {
+            cleanUrl
         }
+        val uriBuilder = Uri.parse(baseRequestUrl).buildUpon()
         // Cache-busting timestamp on every live fetch
         uriBuilder.appendQueryParameter("_t", System.currentTimeMillis().toString())
         val requestUrl = uriBuilder.build().toString()

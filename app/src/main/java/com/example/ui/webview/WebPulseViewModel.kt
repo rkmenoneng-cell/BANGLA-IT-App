@@ -1,8 +1,10 @@
 package com.example.ui.webview
 
 import android.app.Application
+import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.DefaultControlServer
 import com.example.data.FetchConfigResult
 import com.example.data.RemoteConfigRepository
 import com.example.model.AdminPanelProfile
@@ -11,10 +13,16 @@ import com.example.model.EmergencyAlertConfig
 import com.example.model.NativeToolAction
 import com.example.model.RemoteAppConfig
 import com.example.model.TabViewStyle
+import com.example.security.RoleCredentialStore
+import com.example.security.SavedRoleCredentials
 import com.example.security.UrlValidator
+import com.example.services.ApkDownloadProgress
+import com.example.services.AppUpdateInfo
+import com.example.services.AppUpdaterService
 import com.example.services.EmergencyAlertManager
 import com.example.services.LocationCaptureResult
 import com.example.services.LocationCollector
+import com.example.services.UpdateCheckResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,16 +53,35 @@ data class EndpointTestResult(
     val latencyMs: Long = 0L
 )
 
+data class AppUpdaterUiState(
+    val installedVersionName: String = "1.0",
+    val installedVersionCode: Long = 1L,
+    val isChecking: Boolean = false,
+    val showDialog: Boolean = false,
+    val updateInfo: AppUpdateInfo? = null,
+    val checkError: String? = null,
+    val downloadProgress: ApkDownloadProgress = ApkDownloadProgress.Idle,
+    val needsInstallPermissionPrompt: Boolean = false,
+    val dismissedBannerVersion: String = ""
+)
+
 data class WebPulseUiState(
     val isBooting: Boolean = true,
     val isRebootingOverlay: Boolean = false,
     val showStudio: Boolean = false,
+    val showRoleOnboarding: Boolean = false,
+    val isRoleOnboardingDismissible: Boolean = false,
+    val isSwitchingRole: Boolean = false,
     val activeToolAction: String? = null,
     val rebootNonce: Int = 1,
     val activePanelId: String = "",
     val remoteEndpointUrl: String = "",
     val apiKey: String = "",
     val tenantId: String = "",
+    val selectedRole: String = "",
+    val activeTenantId: String = DefaultControlServer.DEFAULT_TENANT_ID,
+    val agentCredentials: SavedRoleCredentials = SavedRoleCredentials(RoleCredentialStore.ROLE_AGENT),
+    val customerCredentials: SavedRoleCredentials = SavedRoleCredentials(RoleCredentialStore.ROLE_CUSTOMER),
     val autoSyncOnLaunch: Boolean = true,
     val lastSyncEpochMillis: Long = 0L,
     val activeConfig: RemoteAppConfig = RemoteAppConfig.defaultConfig(),
@@ -71,23 +98,32 @@ data class WebPulseUiState(
     val unreadNotificationCount: Int = 0,
     val locationSharingEnabled: Boolean = false,
     val isCapturingLocation: Boolean = false,
-    val lastCapturedLocation: CapturedLocationData? = null
-)
+    val lastCapturedLocation: CapturedLocationData? = null,
+    val updater: AppUpdaterUiState = AppUpdaterUiState()
+) {
+    val activeRoleCredentials: SavedRoleCredentials
+        get() = if (selectedRole == RoleCredentialStore.ROLE_CUSTOMER) customerCredentials else agentCredentials
+}
 
 class WebPulseViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = RemoteConfigRepository(application.applicationContext)
+    private val credentialStore = RoleCredentialStore(application.applicationContext)
     private val alertManager = EmergencyAlertManager(application.applicationContext)
     private val locationCollector = LocationCollector(application.applicationContext)
+    private val appUpdaterService = AppUpdaterService(application.applicationContext)
 
     private val _uiState = MutableStateFlow(WebPulseUiState())
     val uiState: StateFlow<WebPulseUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var downloadApkJob: Job? = null
     private var spokenEmergencyIds: Set<String> = emptySet()
     private var dismissedEmergencyIds: Set<String> = emptySet()
     private var readNotificationIds: Set<String> = emptySet()
     private var lastAutoLocationReportMillis: Long = 0L
+    private var hasPromptedVersionKey: String = ""
 
     init {
         bootstrapApp()
@@ -107,6 +143,11 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             dismissedEmergencyIds = stored.dismissedEmergencyIds
             readNotificationIds = stored.readNotificationIds
 
+            val agentCreds = credentialStore.getCredentials(RoleCredentialStore.ROLE_AGENT)
+            val customerCreds = credentialStore.getCredentials(RoleCredentialStore.ROLE_CUSTOMER)
+            val effectiveTenant = stored.activeTenantId.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
+            val installedVer = appUpdaterService.getInstalledVersion()
+
             val initialUrl = initialConfig.navigation.bottomTabs.firstOrNull()?.url
                 ?: initialConfig.baseUrl
 
@@ -116,7 +157,11 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     activePanelId = stored.activePanelId,
                     remoteEndpointUrl = stored.remoteEndpointUrl,
                     apiKey = stored.apiKey,
-                    tenantId = stored.tenantId,
+                    tenantId = effectiveTenant,
+                    selectedRole = stored.selectedRole,
+                    activeTenantId = effectiveTenant,
+                    agentCredentials = agentCreds,
+                    customerCredentials = customerCreds,
                     autoSyncOnLaunch = stored.autoSyncOnLaunch,
                     lastSyncEpochMillis = stored.lastSyncEpochMillis,
                     activeConfig = initialConfig,
@@ -125,22 +170,28 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     selectedTabIndex = 0,
                     gridOpenedTabIndex = null,
                     locationSharingEnabled = stored.locationSharingEnabled,
-                    lastCapturedLocation = stored.lastCapturedLocation
+                    lastCapturedLocation = stored.lastCapturedLocation,
+                    updater = it.updater.copy(
+                        installedVersionName = installedVer.versionName,
+                        installedVersionCode = installedVer.versionCode
+                    )
                 )
             }
 
             evaluateRemoteAlerts(initialConfig, isInitialBoot = true)
 
             val bootStartMs = System.currentTimeMillis()
+            var finalConfig = initialConfig
             if (stored.remoteEndpointUrl.isNotBlank() && stored.autoSyncOnLaunch) {
                 val bootFetch = withTimeoutOrNull(3000L) {
                     repository.fetchRemoteConfig(
                         endpointUrl = stored.remoteEndpointUrl,
                         apiKey = stored.apiKey,
-                        tenantId = stored.tenantId
+                        tenantId = effectiveTenant
                     )
                 }
                 if (bootFetch is FetchConfigResult.Success) {
+                    finalConfig = bootFetch.config
                     val now = System.currentTimeMillis()
                     val updatedPanels = updatePanelMetadataInList(
                         panels = stored.adminPanels,
@@ -176,14 +227,493 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                 val remaining = (initialConfig.splash.durationMs.coerceIn(350L, 1200L) - elapsed).coerceAtLeast(0L)
                 if (remaining > 0L) delay(remaining)
             }
-            _uiState.update { it.copy(isBooting = false) }
+            val needsFirstLaunchRoleChoice = stored.selectedRole.isBlank() && finalConfig.roleOnboarding.enabled
+            _uiState.update {
+                it.copy(
+                    isBooting = false,
+                    showRoleOnboarding = needsFirstLaunchRoleChoice,
+                    isRoleOnboardingDismissible = false
+                )
+            }
             restartAutoSyncPolling()
+            if (finalConfig.hybridAppUpdater.autoCheckOnLaunch) {
+                checkForAppUpdates(
+                    openDialogIfUpdateFound = true,
+                    userInitiated = false
+                )
+            }
+        }
+    }
+
+    fun openAppUpdater(triggerCheck: Boolean = true) {
+        val installedVer = appUpdaterService.getInstalledVersion()
+        _uiState.update {
+            it.copy(
+                updater = it.updater.copy(
+                    installedVersionName = installedVer.versionName,
+                    installedVersionCode = installedVer.versionCode,
+                    showDialog = true,
+                    checkError = null
+                )
+            )
+        }
+        if (triggerCheck) {
+            checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = true)
+        }
+    }
+
+    fun dismissAppUpdaterDialog() {
+        val currentUpdater = _uiState.value.updater
+        val isForced = currentUpdater.updateInfo?.forceUpdate == true && currentUpdater.updateInfo.isUpdateAvailable
+        val isDownloading = currentUpdater.downloadProgress is ApkDownloadProgress.Downloading
+        if (isForced || isDownloading) return
+        _uiState.update {
+            it.copy(
+                updater = it.updater.copy(
+                    showDialog = false,
+                    needsInstallPermissionPrompt = false
+                )
+            )
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        val info = _uiState.value.updater.updateInfo ?: return
+        if (info.forceUpdate) return
+        _uiState.update {
+            it.copy(
+                updater = it.updater.copy(
+                    dismissedBannerVersion = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                )
+            )
+        }
+    }
+
+    fun checkForAppUpdates(
+        openDialogIfUpdateFound: Boolean = false,
+        userInitiated: Boolean = false
+    ) {
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            val state = _uiState.value
+            val installedVer = appUpdaterService.getInstalledVersion()
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        installedVersionName = installedVer.versionName,
+                        installedVersionCode = installedVer.versionCode,
+                        isChecking = true,
+                        checkError = null,
+                        showDialog = if (userInitiated) true else it.updater.showDialog
+                    )
+                )
+            }
+
+            val result = appUpdaterService.checkForUpdates(
+                config = state.activeConfig,
+                panelEndpointUrl = state.remoteEndpointUrl,
+                hasLiveSyncedPanel = state.lastSyncEpochMillis > 0L
+            )
+
+            when (result) {
+                is UpdateCheckResult.Success -> {
+                    val info = result.info
+                    val versionKey = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                    val shouldAutoOpen = openDialogIfUpdateFound &&
+                        info.isUpdateAvailable &&
+                        (info.forceUpdate || userInitiated || hasPromptedVersionKey != versionKey)
+                    if (shouldAutoOpen && info.isUpdateAvailable) {
+                        hasPromptedVersionKey = versionKey
+                    }
+                    _uiState.update {
+                        it.copy(
+                            updater = it.updater.copy(
+                                isChecking = false,
+                                updateInfo = info,
+                                checkError = null,
+                                showDialog = when {
+                                    userInitiated -> true
+                                    shouldAutoOpen -> true
+                                    else -> it.updater.showDialog
+                                }
+                            )
+                        )
+                    }
+                }
+
+                is UpdateCheckResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            updater = it.updater.copy(
+                                isChecking = false,
+                                checkError = if (userInitiated) result.message else null
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownloadAndInstall() {
+        val state = _uiState.value
+        val info = state.updater.updateInfo ?: return
+        val apkUrl = info.apkDownloadUrl.trim()
+
+        if (apkUrl.isBlank()) {
+            openUpdateFallbackPage(info.fallbackPageUrl)
+            return
+        }
+
+        // If already downloaded cleanly, launch installer right away
+        val existingReady = state.updater.downloadProgress as? ApkDownloadProgress.ReadyToInstall
+        if (existingReady != null && existingReady.apkFile.exists()) {
+            attemptApkInstall(existingReady.apkFile)
+            return
+        }
+
+        downloadApkJob?.cancel()
+        downloadApkJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        downloadProgress = ApkDownloadProgress.Downloading(0, 0L, info.apkSizeBytes),
+                        needsInstallPermissionPrompt = false
+                    )
+                )
+            }
+
+            val downloadResult = appUpdaterService.downloadApk(
+                apkUrl = apkUrl,
+                panelEndpointUrl = state.remoteEndpointUrl
+            ) { percent, downloadedBytes, totalBytes ->
+                _uiState.update {
+                    it.copy(
+                        updater = it.updater.copy(
+                            downloadProgress = ApkDownloadProgress.Downloading(
+                                percent = percent,
+                                downloadedBytes = downloadedBytes,
+                                totalBytes = totalBytes
+                            )
+                        )
+                    )
+                }
+            }
+
+            downloadResult.fold(
+                onSuccess = { apkFile ->
+                    _uiState.update {
+                        it.copy(
+                            updater = it.updater.copy(
+                                downloadProgress = ApkDownloadProgress.ReadyToInstall(apkFile)
+                            )
+                        )
+                    }
+                    attemptApkInstall(apkFile)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            updater = it.updater.copy(
+                                downloadProgress = ApkDownloadProgress.Error(
+                                    err.localizedMessage ?: "APK download failed. Try opening the GitHub download page."
+                                )
+                            ),
+                            snackbarMessage = "APK download failed. You can open the GitHub Release page instead."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun attemptApkInstall(apkFile: java.io.File) {
+        if (!appUpdaterService.canRequestPackageInstalls()) {
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        needsInstallPermissionPrompt = true
+                    ),
+                    snackbarMessage = "Please enable \"Allow from this source\" to install the APK update."
+                )
+            }
+            return
+        }
+        val launchRes = appUpdaterService.launchApkInstaller(apkFile)
+        launchRes.fold(
+            onSuccess = {
+                _uiState.update {
+                    it.copy(
+                        updater = it.updater.copy(needsInstallPermissionPrompt = false)
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        updater = it.updater.copy(
+                            downloadProgress = ApkDownloadProgress.Error(
+                                err.localizedMessage ?: "Could not launch Android package installer."
+                            )
+                        )
+                    )
+                }
+            }
+        )
+    }
+
+    fun openInstallUnknownAppsSettings() {
+        runCatching {
+            val intent = appUpdaterService.buildUnknownSourcesSettingsIntent()
+            getApplication<Application>().startActivity(intent)
+        }.onFailure {
+            _uiState.update { it.copy(snackbarMessage = "Unable to open Install Unknown Apps settings.") }
+        }
+    }
+
+    fun retryPendingInstallIfAllowed() {
+        val updater = _uiState.value.updater
+        val ready = updater.downloadProgress as? ApkDownloadProgress.ReadyToInstall ?: return
+        if (updater.needsInstallPermissionPrompt && appUpdaterService.canRequestPackageInstalls()) {
+            attemptApkInstall(ready.apkFile)
+        }
+    }
+
+    fun openUpdateFallbackPage(rawUrl: String) {
+        val safeUrl = UrlValidator.sanitizeHttpsUrl(rawUrl)
+            ?: _uiState.value.activeConfig.hybridAppUpdater.fallbackDownloadPageUrl.ifBlank {
+                AppUpdaterService.DEFAULT_FALLBACK_PAGE_URL
+            }
+        openSafeExternalUri(getApplication<Application>(), safeUrl)
+    }
+
+    fun openRoleSwitcher() {
+        _uiState.update {
+            it.copy(
+                showRoleOnboarding = true,
+                isRoleOnboardingDismissible = it.selectedRole.isNotBlank(),
+                showStudio = false,
+                activeToolAction = null
+            )
+        }
+    }
+
+    fun dismissRoleSwitcher() {
+        val current = _uiState.value
+        if (current.isRoleOnboardingDismissible && !current.isSwitchingRole) {
+            _uiState.update { it.copy(showRoleOnboarding = false) }
+        }
+    }
+
+    fun selectUserRole(role: String) {
+        val current = _uiState.value
+        if (current.isSwitchingRole) return
+        val normalizedRole = RoleCredentialStore.normalizeRole(role)
+        val onboarding = current.activeConfig.roleOnboarding
+        val targetTenant = if (normalizedRole == RoleCredentialStore.ROLE_CUSTOMER) {
+            onboarding.customerTenantId.ifBlank { DefaultControlServer.CUSTOMER_TENANT_ID }
+        } else {
+            onboarding.agentTenantId.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
+        }
+        val baseEndpoint = current.remoteEndpointUrl.ifBlank { DefaultControlServer.CONFIG_BASE_URL }
+        val targetEndpoint = DefaultControlServer.buildTenantEndpointUrl(baseEndpoint, targetTenant)
+        val isSwitchingBetweenRoles = current.selectedRole.isNotBlank() && current.selectedRole != normalizedRole
+
+        val updatedPanels = current.adminPanels.map { panel ->
+            if (panel.id == current.activePanelId) {
+                panel.copy(endpointUrl = targetEndpoint, tenantId = targetTenant)
+            } else {
+                panel
+            }
+        }
+
+        viewModelScope.launch {
+            if (isSwitchingBetweenRoles) {
+                // Clear portal session cookies when switching roles so the selected role's encrypted credentials auto-login cleanly
+                runCatching {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                }
+            }
+
+            repository.saveSelectedRoleAndTenant(
+                role = normalizedRole,
+                tenantId = targetTenant,
+                endpointUrl = targetEndpoint,
+                adminPanels = updatedPanels
+            )
+
+            // First-launch Agent selection: keep default agent config intact without altering tabs/settings
+            val alreadyOnDefaultAgent = normalizedRole == RoleCredentialStore.ROLE_AGENT &&
+                current.selectedRole.isBlank() &&
+                current.activeTenantId.equals(targetTenant, ignoreCase = true)
+
+            if (alreadyOnDefaultAgent) {
+                _uiState.update {
+                    it.copy(
+                        selectedRole = normalizedRole,
+                        activeTenantId = targetTenant,
+                        tenantId = targetTenant,
+                        remoteEndpointUrl = targetEndpoint,
+                        adminPanels = updatedPanels,
+                        showRoleOnboarding = false,
+                        isRoleOnboardingDismissible = false,
+                        snackbarMessage = "এজেন্ট প্রোফাইল চালু হয়েছে"
+                    )
+                }
+                maybeReportForegroundLocationSilently(_uiState.value.activeConfig)
+                restartAutoSyncPolling()
+                return@launch
+            }
+
+            // Customer selection OR switching between Agent <-> Customer: fetch live tenant config (no-cache) and re-render UI
+            _uiState.update {
+                it.copy(
+                    isSwitchingRole = true,
+                    selectedRole = normalizedRole,
+                    activeTenantId = targetTenant,
+                    tenantId = targetTenant,
+                    remoteEndpointUrl = targetEndpoint,
+                    adminPanels = updatedPanels,
+                    syncBanner = SyncBannerState.Syncing
+                )
+            }
+
+            repository.clearCachedConfig()
+            val result = repository.fetchRemoteConfig(
+                endpointUrl = targetEndpoint,
+                apiKey = current.apiKey,
+                tenantId = targetTenant
+            )
+            val now = System.currentTimeMillis()
+            val roleLabelBn = if (normalizedRole == RoleCredentialStore.ROLE_CUSTOMER) "গ্রাহক" else "এজেন্ট"
+
+            when (result) {
+                is FetchConfigResult.Success -> {
+                    val syncedPanels = updatePanelMetadataInList(
+                        panels = updatedPanels,
+                        panelId = current.activePanelId,
+                        config = result.config,
+                        syncedMillis = now
+                    )
+                    repository.saveActiveConfigAndPanels(
+                        config = result.config,
+                        adminPanels = syncedPanels,
+                        syncTimestamp = now,
+                        rawJson = result.rawJson
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isSwitchingRole = false,
+                            showRoleOnboarding = false,
+                            isRoleOnboardingDismissible = false
+                        )
+                    }
+                    applyConfigAndRebootInternal(
+                        config = result.config,
+                        adminPanels = syncedPanels,
+                        lastSyncMillis = now,
+                        notice = "$roleLabelBn প্রোফাইল লোড হয়েছে (v${result.config.configVersion})",
+                        showSplash = false
+                    )
+                    maybeReportForegroundLocationSilently(result.config)
+                }
+
+                is FetchConfigResult.Failure -> {
+                    val fallbackConfig = if (normalizedRole == RoleCredentialStore.ROLE_CUSTOMER) {
+                        RemoteAppConfig.defaultCustomerConfig()
+                    } else {
+                        RemoteAppConfig.defaultConfig()
+                    }
+                    repository.saveActiveConfigAndPanels(
+                        config = fallbackConfig,
+                        adminPanels = updatedPanels,
+                        syncTimestamp = 0L
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isSwitchingRole = false,
+                            showRoleOnboarding = false,
+                            isRoleOnboardingDismissible = false
+                        )
+                    }
+                    applyConfigAndRebootInternal(
+                        config = fallbackConfig,
+                        adminPanels = updatedPanels,
+                        lastSyncMillis = 0L,
+                        notice = "$roleLabelBn প্রোফাইল চালু (অফলাইন ফলব্যাক): ${result.message}",
+                        showSplash = false
+                    )
+                }
+            }
+            restartAutoSyncPolling()
+        }
+    }
+
+    fun saveRoleCredentials(
+        role: String,
+        username: String,
+        password: String,
+        showToast: Boolean = true
+    ) {
+        val normalized = RoleCredentialStore.normalizeRole(role)
+        val cleanUser = username.trim()
+        if (cleanUser.isBlank() || password.isBlank()) return
+
+        val existing = if (normalized == RoleCredentialStore.ROLE_CUSTOMER) {
+            _uiState.value.customerCredentials
+        } else {
+            _uiState.value.agentCredentials
+        }
+        val unchanged = existing.username == cleanUser && existing.password == password
+        if (unchanged && !showToast) return
+
+        val saved = credentialStore.saveCredentials(normalized, cleanUser, password)
+        if (!saved) return
+
+        val updatedCreds = SavedRoleCredentials(
+            role = normalized,
+            username = cleanUser,
+            password = password
+        )
+        val roleTitle = if (normalized == RoleCredentialStore.ROLE_CUSTOMER) "Customer" else "Agent"
+        _uiState.update {
+            it.copy(
+                agentCredentials = if (normalized == RoleCredentialStore.ROLE_AGENT) updatedCreds else it.agentCredentials,
+                customerCredentials = if (normalized == RoleCredentialStore.ROLE_CUSTOMER) updatedCreds else it.customerCredentials,
+                snackbarMessage = if (showToast || !unchanged) "Saved $roleTitle login credentials securely" else it.snackbarMessage
+            )
+        }
+    }
+
+    fun clearRoleCredentials(role: String) {
+        val normalized = RoleCredentialStore.normalizeRole(role)
+        credentialStore.clearCredentials(normalized)
+        val cleared = SavedRoleCredentials(role = normalized)
+        val roleTitle = if (normalized == RoleCredentialStore.ROLE_CUSTOMER) "Customer" else "Agent"
+        _uiState.update {
+            it.copy(
+                agentCredentials = if (normalized == RoleCredentialStore.ROLE_AGENT) cleared else it.agentCredentials,
+                customerCredentials = if (normalized == RoleCredentialStore.ROLE_CUSTOMER) cleared else it.customerCredentials,
+                snackbarMessage = "Cleared saved $roleTitle credentials"
+            )
+        }
+    }
+
+    fun clearAllCredentials() {
+        credentialStore.clearAllCredentials()
+        _uiState.update {
+            it.copy(
+                agentCredentials = SavedRoleCredentials(RoleCredentialStore.ROLE_AGENT),
+                customerCredentials = SavedRoleCredentials(RoleCredentialStore.ROLE_CUSTOMER),
+                snackbarMessage = "Cleared saved credentials for both roles"
+            )
         }
     }
 
     fun syncOnResume() {
         val current = _uiState.value
-        if (current.isBooting || current.remoteEndpointUrl.isBlank()) return
+        if (current.isBooting || current.isSwitchingRole || current.remoteEndpointUrl.isBlank()) return
         syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
     }
 
@@ -197,11 +727,12 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             while (isActive) {
                 delay(intervalSec * 1000L)
                 val latestState = _uiState.value
-                if (latestState.remoteEndpointUrl.isNotBlank() && !latestState.isBooting) {
+                if (latestState.remoteEndpointUrl.isNotBlank() && !latestState.isBooting && !latestState.isSwitchingRole) {
+                    val activeTenant = latestState.activeTenantId.ifBlank { latestState.tenantId }
                     val result = repository.fetchRemoteConfig(
                         endpointUrl = latestState.remoteEndpointUrl,
                         apiKey = latestState.apiKey,
-                        tenantId = latestState.tenantId
+                        tenantId = activeTenant
                     )
                     if (result is FetchConfigResult.Success) {
                         val now = System.currentTimeMillis()
@@ -345,8 +876,9 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun onLocationAndGpsReady() {
-        val cfg = _uiState.value.activeConfig
-        if (!cfg.locationConfig.enabled || cfg.locationConfig.reportUrl.isBlank()) return
+        val state = _uiState.value
+        val cfg = state.activeConfig
+        if (!cfg.locationConfig.enabled) return
         if (!locationCollector.hasLocationPermission() || !locationCollector.isLocationProviderEnabled()) return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
@@ -354,9 +886,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             val capture = locationCollector.captureCurrentLocation()
             if (capture is LocationCaptureResult.Success) {
                 val upload = locationCollector.uploadLocationToPanel(
-                    reportUrl = cfg.locationConfig.reportUrl,
-                    apiKey = _uiState.value.apiKey,
-                    panelId = cfg.panelId,
+                    reportUrl = cfg.locationConfig.reportUrl.ifBlank { DefaultControlServer.LOCATION_REPORT_URL },
+                    apiKey = state.apiKey,
+                    panelId = state.activeTenantId.ifBlank { cfg.panelId },
+                    role = RoleCredentialStore.normalizeRole(state.selectedRole),
                     location = capture.data
                 )
                 if (upload.isSuccess) {
@@ -371,17 +904,19 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun maybeReportForegroundLocationSilently(config: RemoteAppConfig) {
         val locCfg = config.locationConfig
-        if (!locCfg.enabled || locCfg.reportUrl.isBlank()) return
+        if (!locCfg.enabled) return
         if (!locationCollector.hasLocationPermission() || !locationCollector.isLocationProviderEnabled()) return
         val now = System.currentTimeMillis()
         if (now - lastAutoLocationReportMillis < 5 * 60 * 1000L) return
 
+        val state = _uiState.value
         val capture = locationCollector.captureCurrentLocation()
         if (capture is LocationCaptureResult.Success) {
             val upload = locationCollector.uploadLocationToPanel(
-                reportUrl = locCfg.reportUrl,
-                apiKey = _uiState.value.apiKey,
-                panelId = config.panelId,
+                reportUrl = locCfg.reportUrl.ifBlank { DefaultControlServer.LOCATION_REPORT_URL },
+                apiKey = state.apiKey,
+                panelId = state.activeTenantId.ifBlank { config.panelId },
+                role = RoleCredentialStore.normalizeRole(state.selectedRole),
                 location = capture.data
             )
             if (upload.isSuccess) {
@@ -399,14 +934,16 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             when (val result = locationCollector.captureCurrentLocation()) {
                 is LocationCaptureResult.Success -> {
                     var savedData = result.data
-                    val locCfg = _uiState.value.activeConfig.locationConfig
+                    val state = _uiState.value
+                    val locCfg = state.activeConfig.locationConfig
                     var statusMsg = "Location captured (${String.format(Locale.US, "%.4f", savedData.latitude)}, ${String.format(Locale.US, "%.4f", savedData.longitude)})"
 
-                    if (locCfg.enabled && _uiState.value.locationSharingEnabled && locCfg.reportUrl.isNotBlank()) {
+                    if (locCfg.enabled) {
                         val uploadRes = locationCollector.uploadLocationToPanel(
-                            reportUrl = locCfg.reportUrl,
-                            apiKey = _uiState.value.apiKey,
-                            panelId = _uiState.value.activeConfig.panelId,
+                            reportUrl = locCfg.reportUrl.ifBlank { DefaultControlServer.LOCATION_REPORT_URL },
+                            apiKey = state.apiKey,
+                            panelId = state.activeTenantId.ifBlank { state.activeConfig.panelId },
+                            role = RoleCredentialStore.normalizeRole(state.selectedRole),
                             location = savedData
                         )
                         if (uploadRes.isSuccess) {
@@ -438,8 +975,9 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun uploadLastLocationToPanel() {
-        val loc = _uiState.value.lastCapturedLocation ?: return
-        val locCfg = _uiState.value.activeConfig.locationConfig
+        val state = _uiState.value
+        val loc = state.lastCapturedLocation ?: return
+        val locCfg = state.activeConfig.locationConfig
         if (!locCfg.enabled) {
             _uiState.update { it.copy(snackbarMessage = "Location telemetry is currently disabled from the Admin Panel.") }
             return
@@ -447,9 +985,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturingLocation = true) }
             val result = locationCollector.uploadLocationToPanel(
-                reportUrl = locCfg.reportUrl,
-                apiKey = _uiState.value.apiKey,
-                panelId = _uiState.value.activeConfig.panelId,
+                reportUrl = locCfg.reportUrl.ifBlank { DefaultControlServer.LOCATION_REPORT_URL },
+                apiKey = state.apiKey,
+                panelId = state.activeTenantId.ifBlank { state.activeConfig.panelId },
+                role = RoleCredentialStore.normalizeRole(state.selectedRole),
                 location = loc
             )
             result.fold(
@@ -500,10 +1039,11 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             if (clearCacheBeforeFetch) {
                 repository.clearCachedConfig()
             }
+            val activeTenant = current.activeTenantId.ifBlank { current.tenantId }
             val result = repository.fetchRemoteConfig(
                 endpointUrl = current.remoteEndpointUrl,
                 apiKey = current.apiKey,
-                tenantId = current.tenantId
+                tenantId = activeTenant
             )
             when (result) {
                 is FetchConfigResult.Success -> {
@@ -653,6 +1193,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                             remoteEndpointUrl = newProfile.endpointUrl,
                             apiKey = newProfile.apiKey,
                             tenantId = newProfile.tenantId,
+                            activeTenantId = newProfile.tenantId.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID },
                             adminPanels = updatedPanels,
                             showStudio = false,
                             activeToolAction = null,
@@ -840,6 +1381,13 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             )
         }
         evaluateRemoteAlerts(newConfig, isInitialBoot = false)
+        val releaseMetadataChanged =
+            newConfig.releaseInfo.versionCode != previousConfig.releaseInfo.versionCode ||
+                newConfig.releaseInfo.apkUrl != previousConfig.releaseInfo.apkUrl ||
+                newConfig.hybridAppUpdater != previousConfig.hybridAppUpdater
+        if (releaseMetadataChanged) {
+            checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = false)
+        }
     }
 
     private fun updatePanelMetadataInList(

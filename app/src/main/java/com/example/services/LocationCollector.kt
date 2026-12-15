@@ -137,9 +137,11 @@ class LocationCollector(private val context: Context) {
         reportUrl: String,
         apiKey: String,
         panelId: String,
+        role: String,
         location: CapturedLocationData
     ): Result<String> = withContext(Dispatchers.IO) {
-        val safeUrl = UrlValidator.sanitizeWebUrl(reportUrl)
+        val effectiveReportUrl = reportUrl.trim().ifBlank { "https://banglait.net/appcon/api/report-location.php" }
+        val safeUrl = UrlValidator.sanitizeWebUrl(effectiveReportUrl)
             ?: return@withContext Result.failure(IllegalArgumentException("No valid PHP location report URL configured in Admin Panel."))
 
         val isoFormatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -147,7 +149,8 @@ class LocationCollector(private val context: Context) {
         }
 
         val payload = JSONObject().apply {
-            put("panelId", panelId)
+            put("panelId", panelId.ifBlank { "banglait_default" })
+            put("role", role.ifBlank { "agent" })
             put("latitude", location.latitude)
             put("longitude", location.longitude)
             put("accuracyMeters", location.accuracyMeters)
@@ -159,6 +162,7 @@ class LocationCollector(private val context: Context) {
             .url(safeUrl)
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache, no-store, must-revalidate")
             .header("X-WebPulse-Client", "android")
 
         if (apiKey.isNotBlank()) {

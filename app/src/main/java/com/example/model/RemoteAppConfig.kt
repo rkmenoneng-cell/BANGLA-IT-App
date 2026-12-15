@@ -109,6 +109,8 @@ data class RemoteAppConfig(
     val locationConfig: LocationTelemetryConfig = LocationTelemetryConfig(),
     val ispTools: IspToolsConfig = IspToolsConfig(),
     val releaseInfo: ReleaseNotesConfig = ReleaseNotesConfig(),
+    val roleOnboarding: RoleOnboardingConfig = RoleOnboardingConfig(),
+    val hybridAppUpdater: HybridAppUpdaterConfig = HybridAppUpdaterConfig(),
     val autoSyncSeconds: Int = 30
 ) {
     companion object {
@@ -338,16 +340,54 @@ data class RemoteAppConfig(
             ),
             ispTools = IspToolsConfig.defaultTools(),
             releaseInfo = ReleaseNotesConfig.defaultReleaseNotes(),
+            roleOnboarding = RoleOnboardingConfig(),
+            hybridAppUpdater = HybridAppUpdaterConfig(),
             autoSyncSeconds = 30
         )
+
+        fun defaultCustomerConfig(): RemoteAppConfig {
+            val base = defaultConfig()
+            val customerTabs = base.navigation.bottomTabs.filterNot { it.id.equals("isp", ignoreCase = true) }
+            return base.copy(
+                panelId = "banglait_customer",
+                tagline = "Customer Portal & Network Tools",
+                baseUrl = customerTabs.firstOrNull()?.url ?: "https://care.banglait.net",
+                navigation = base.navigation.copy(bottomTabs = customerTabs)
+            )
+        }
     }
 }
 
 @JsonClass(generateAdapter = true)
+data class RoleOnboardingConfig(
+    val enabled: Boolean = true,
+    val promptTitle: String = "আপনি কি একজন গ্রাহক নাকি একজন এজেন্ট?",
+    val promptSubtitle: String = "সঠিক পোর্টাল ও সেটিংস লোড করতে আপনার ধরন নির্বাচন করুন।",
+    val agentLabel: String = "আমি একজন এজেন্ট",
+    val agentDescription: String = "ISP পোর্টাল, নেটওয়ার্ক টুলস ও পূর্ণাঙ্গ অ্যাক্সেস",
+    val agentTenantId: String = "banglait_default",
+    val customerLabel: String = "আমি একজন গ্রাহক",
+    val customerDescription: String = "কাস্টমার কেয়ার, বাংলা আইটি ওয়েবসাইট ও সাপোর্ট",
+    val customerTenantId: String = "banglait_customer"
+)
+
+@JsonClass(generateAdapter = true)
+data class HybridAppUpdaterConfig(
+    val enabled: Boolean = true,
+    val githubOwner: String = "rkmenoneng-cell",
+    val githubRepo: String = "BANGLA-IT-App",
+    val githubApiUrl: String = "https://api.github.com/repos/rkmenoneng-cell/BANGLA-IT-App/releases/latest",
+    val fallbackDownloadPageUrl: String = "https://github.com/rkmenoneng-cell/BANGLA-IT-App/releases/latest",
+    val forceUpdate: Boolean = false,
+    val autoCheckOnLaunch: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
 data class ReleaseNotesConfig(
-    val versionName: String = "3.0.1",
-    val versionCode: Int = 3,
-    val buildNumber: String = "BUILD-103",
+    val versionName: String = "1.0",
+    val versionCode: Int = 1,
+    val buildNumber: String = "BUILD-100",
+    val apkUrl: String = "",
     val releasedAt: String = "",
     val summary: String = "",
     val highlights: List<String> = emptyList(),
@@ -355,20 +395,21 @@ data class ReleaseNotesConfig(
 ) {
     companion object {
         fun defaultReleaseNotes(): ReleaseNotesConfig = ReleaseNotesConfig(
-            versionName = "3.0.1",
-            versionCode = 3,
-            buildNumber = "BUILD-103",
+            versionName = "1.0",
+            versionCode = 1,
+            buildNumber = "BUILD-100",
+            apkUrl = "",
             releasedAt = "Live Bangla IT Release",
             summary = "Remote-controlled Bangla IT ISP Portal & Network Diagnostics Suite synced with banglait.net/appcon.",
             highlights = listOf(
-                "Updated official Bangla IT launcher icon and branded splash screen logo",
-                "Added What's New changelog viewer synced directly from the PHP Control Panel",
+                "Hybrid Update System combining instant Live Config OTA sync with GitHub & Panel App Updater",
+                "Role-separated Customer & Agent profiles with AES-256 encrypted login credential auto-fill",
                 "Configured ISP, User, Bangla IT, and Support tabs with dynamic remote layouts",
                 "Included Speed Test, ISP Ping, Game Ping, DNS Check, Location Check-In & Voice Emergency Alerts"
             ),
             history = listOf(
                 ReleaseHistoryItem(
-                    versionName = "3.0.0",
+                    versionName = "1.0",
                     buildNumber = "BUILD-100",
                     releasedAt = "Initial Release",
                     highlights = listOf(

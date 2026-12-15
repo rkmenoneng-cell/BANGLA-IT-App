@@ -28,4 +28,14 @@
     <string name="whats_new_current_updates">Current Updates</string>
     <string name="whats_new_previous_releases">Previous Updates</string>
     <string name="whats_new_empty">No release notes published yet from your PHP Control Panel.</string>
+    <string name="action_switch_role">Switch Role (এজেন্ট / গ্রাহক পরিবর্তন)</string>
+    <string name="role_label_agent">এজেন্ট (Agent)</string>
+    <string name="role_label_customer">গ্রাহক (Customer)</string>
+    <string name="action_app_updater">App Updater</string>
+    <string name="updater_title">App Updater</string>
+    <string name="updater_update_now">Update Now</string>
+    <string name="updater_later">Later</string>
+    <string name="updater_check_now">Check for Updates</string>
+    <string name="updater_open_release_page">Open Download Page</string>
+    <string name="updater_up_to_date">You are running the latest version.</string>
 </resources>

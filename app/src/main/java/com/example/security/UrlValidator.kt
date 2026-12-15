@@ -3,12 +3,14 @@ package com.example.security
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import com.example.model.DrawerItemConfig
+import com.example.model.HybridAppUpdaterConfig
 import com.example.model.IspToolsConfig
 import com.example.model.NativeToolAction
 import com.example.model.PingTargetConfig
 import com.example.model.ReleaseHistoryItem
 import com.example.model.ReleaseNotesConfig
 import com.example.model.RemoteAppConfig
+import com.example.model.RoleOnboardingConfig
 import com.example.model.TabCategory
 
 object UrlValidator {
@@ -33,6 +35,16 @@ object UrlValidator {
             if (host.isNullOrEmpty() || host.contains(" ")) return null
             uri.toString()
         } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun sanitizeHttpsUrl(raw: String?): String? {
+        val cleaned = sanitizeWebUrl(raw) ?: return null
+        val uri = runCatching { Uri.parse(cleaned) }.getOrNull() ?: return null
+        return if (uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) {
+            cleaned
+        } else {
             null
         }
     }
@@ -220,9 +232,10 @@ object UrlValidator {
 
         val safeReleaseInfo = ReleaseNotesConfig(
             versionName = raw.releaseInfo.versionName.trim().take(24)
-                .ifBlank { raw.configVersion.trim().take(24).ifBlank { "3.0.1" } },
+                .ifBlank { raw.configVersion.trim().take(24).ifBlank { "1.0" } },
             versionCode = raw.releaseInfo.versionCode.coerceIn(1, 999999),
             buildNumber = raw.releaseInfo.buildNumber.trim().take(32),
+            apkUrl = sanitizeHttpsUrl(raw.releaseInfo.apkUrl) ?: "",
             releasedAt = raw.releaseInfo.releasedAt.trim().take(48),
             summary = raw.releaseInfo.summary.trim().take(320),
             highlights = raw.releaseInfo.highlights
@@ -240,6 +253,64 @@ object UrlValidator {
                         .take(12)
                 )
             }.filter { it.versionName.isNotBlank() || it.highlights.isNotEmpty() }.take(25)
+        )
+
+        val defaultUpdater = HybridAppUpdaterConfig()
+        val safeOwner = raw.hybridAppUpdater.githubOwner
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "")
+            .take(64)
+            .ifBlank { defaultUpdater.githubOwner }
+        val safeRepo = raw.hybridAppUpdater.githubRepo
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "")
+            .take(100)
+            .ifBlank { defaultUpdater.githubRepo }
+        val rawApiUrl = sanitizeHttpsUrl(raw.hybridAppUpdater.githubApiUrl)
+        val safeGithubApiUrl = if (rawApiUrl != null && extractHost(rawApiUrl) == "api.github.com") {
+            rawApiUrl
+        } else {
+            "https://api.github.com/repos/$safeOwner/$safeRepo/releases/latest"
+        }
+        val safeFallbackPage = sanitizeHttpsUrl(raw.hybridAppUpdater.fallbackDownloadPageUrl)
+            ?: "https://github.com/$safeOwner/$safeRepo/releases/latest"
+        val safeHybridUpdater = HybridAppUpdaterConfig(
+            enabled = raw.hybridAppUpdater.enabled,
+            githubOwner = safeOwner,
+            githubRepo = safeRepo,
+            githubApiUrl = safeGithubApiUrl,
+            fallbackDownloadPageUrl = safeFallbackPage,
+            forceUpdate = raw.hybridAppUpdater.forceUpdate,
+            autoCheckOnLaunch = raw.hybridAppUpdater.autoCheckOnLaunch
+        )
+
+        val safeAgentTenant = raw.roleOnboarding.agentTenantId
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9_-]"), "")
+            .take(48)
+            .ifBlank { "banglait_default" }
+        val safeCustomerTenant = raw.roleOnboarding.customerTenantId
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9_-]"), "")
+            .take(48)
+            .ifBlank { "banglait_customer" }
+        val defaultRoleOnboarding = RoleOnboardingConfig()
+        val safeRoleOnboarding = RoleOnboardingConfig(
+            enabled = raw.roleOnboarding.enabled,
+            promptTitle = raw.roleOnboarding.promptTitle.trim().take(120)
+                .ifBlank { defaultRoleOnboarding.promptTitle },
+            promptSubtitle = raw.roleOnboarding.promptSubtitle.trim().take(180)
+                .ifBlank { defaultRoleOnboarding.promptSubtitle },
+            agentLabel = raw.roleOnboarding.agentLabel.trim().take(60)
+                .ifBlank { defaultRoleOnboarding.agentLabel },
+            agentDescription = raw.roleOnboarding.agentDescription.trim().take(140)
+                .ifBlank { defaultRoleOnboarding.agentDescription },
+            agentTenantId = safeAgentTenant,
+            customerLabel = raw.roleOnboarding.customerLabel.trim().take(60)
+                .ifBlank { defaultRoleOnboarding.customerLabel },
+            customerDescription = raw.roleOnboarding.customerDescription.trim().take(140)
+                .ifBlank { defaultRoleOnboarding.customerDescription },
+            customerTenantId = safeCustomerTenant
         )
 
         return raw.copy(
@@ -271,6 +342,8 @@ object UrlValidator {
             locationConfig = safeLocation,
             ispTools = safeTools,
             releaseInfo = safeReleaseInfo,
+            roleOnboarding = safeRoleOnboarding,
+            hybridAppUpdater = safeHybridUpdater,
             autoSyncSeconds = clampedAutoSync
         )
     }
