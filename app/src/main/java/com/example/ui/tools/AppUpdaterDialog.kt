@@ -80,14 +80,14 @@ fun AppUpdateAvailableBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "New version v${updateInfo.remoteVersionName} available",
+                    text = "Available: ${updateInfo.formattedAvailableVersion()}",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${updateInfo.sourceLabel} • Tap to download & install",
+                    text = "Installed: ${updateInfo.formattedInstalledVersion()} • ${updateInfo.sourceLabel}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     maxLines = 1,
@@ -194,7 +194,7 @@ fun AppUpdaterDialog(
                             )
                         }
                         Text(
-                            text = "Installed: v$installedVersionName (build $installedVersionCode)",
+                            text = "Installed Version: $installedVersionName ($installedVersionCode)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -317,8 +317,14 @@ fun AppUpdaterDialog(
                                     ""
                                 }
                                 Text(
-                                    text = "Latest: v${updateInfo.remoteVersionName} (build ${updateInfo.remoteVersionCode})$sizePart$datePart",
+                                    text = "Installed Version: ${updateInfo.formattedInstalledVersion()}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "Available Version: ${updateInfo.formattedAvailableVersion()}$sizePart$datePart",
                                     style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                             }
@@ -370,7 +376,12 @@ fun AppUpdaterDialog(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = "Live UI & config settings continue updating automatically in real time.",
+                                        text = buildString {
+                                            append("Installed Version: $installedVersionName ($installedVersionCode)")
+                                            if (updateInfo != null) {
+                                                append("\nLatest Checked (${updateInfo.sourceLabel}): ${updateInfo.formattedAvailableVersion()}")
+                                            }
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

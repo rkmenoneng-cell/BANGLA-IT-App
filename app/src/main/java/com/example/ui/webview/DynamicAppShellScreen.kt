@@ -428,7 +428,12 @@ fun DynamicAppShellScreen(
                                                 )
                                                 DropdownMenuItem(
                                                     text = {
-                                                        val updateReady = uiState.updater.updateInfo?.isUpdateAvailable == true
+                                                        val info = uiState.updater.updateInfo
+                                                        val updateReady = info != null &&
+                                                            info.isUpdateAvailable &&
+                                                            !(info.hasRemoteVersionCode &&
+                                                                info.remoteVersionCode > 0L &&
+                                                                uiState.updater.installedVersionCode >= info.remoteVersionCode)
                                                         val label = stringResource(R.string.action_app_updater)
                                                         Text(if (updateReady) "$label (NEW)" else label)
                                                     },
@@ -601,10 +606,21 @@ fun DynamicAppShellScreen(
                                 val updateBannerKey = availableUpdate?.let {
                                     "${it.remoteVersionName}_${it.remoteVersionCode}"
                                 }.orEmpty()
+                                val isBannerDismissed = availableUpdate != null && (
+                                    uiState.updater.dismissedBannerVersion == updateBannerKey ||
+                                        (availableUpdate.hasRemoteVersionCode &&
+                                            availableUpdate.remoteVersionCode > 0L &&
+                                            uiState.updater.dismissedBannerVersionCode >= availableUpdate.remoteVersionCode)
+                                    )
+                                val isAlreadyInstalled = availableUpdate != null &&
+                                    availableUpdate.hasRemoteVersionCode &&
+                                    availableUpdate.remoteVersionCode > 0L &&
+                                    uiState.updater.installedVersionCode >= availableUpdate.remoteVersionCode
                                 val showUpdateBanner = availableUpdate != null &&
                                     availableUpdate.isUpdateAvailable &&
+                                    !isAlreadyInstalled &&
                                     !uiState.updater.showDialog &&
-                                    (availableUpdate.forceUpdate || uiState.updater.dismissedBannerVersion != updateBannerKey)
+                                    (availableUpdate.forceUpdate || !isBannerDismissed)
                                 if (showUpdateBanner && availableUpdate != null) {
                                     AppUpdateAvailableBanner(
                                         updateInfo = availableUpdate,
@@ -720,10 +736,14 @@ fun DynamicAppShellScreen(
                             selectedRole = uiState.selectedRole,
                             activeTenantId = uiState.activeTenantId,
                             hasActiveRoleCredentials = uiState.activeRoleCredentials.isComplete,
-                            installedVersionName = uiState.updater.installedVersionName,
-                            availableUpdateVersion = uiState.updater.updateInfo
-                                ?.takeIf { it.isUpdateAvailable }
-                                ?.remoteVersionName
+                            installedVersionLabel = "${uiState.updater.installedVersionName} (${uiState.updater.installedVersionCode})",
+                            availableUpdateLabel = uiState.updater.updateInfo
+                                ?.takeIf { info ->
+                                    info.isUpdateAvailable && !(info.hasRemoteVersionCode &&
+                                        info.remoteVersionCode > 0L &&
+                                        uiState.updater.installedVersionCode >= info.remoteVersionCode)
+                                }
+                                ?.formattedAvailableVersion()
                                 .orEmpty(),
                             lastSyncMillis = uiState.lastSyncEpochMillis,
                             unreadNotifications = uiState.unreadNotificationCount,
@@ -997,8 +1017,8 @@ private fun DynamicDrawerSheet(
     selectedRole: String,
     activeTenantId: String,
     hasActiveRoleCredentials: Boolean,
-    installedVersionName: String,
-    availableUpdateVersion: String,
+    installedVersionLabel: String,
+    availableUpdateLabel: String,
     lastSyncMillis: Long,
     unreadNotifications: Int,
     drawerTabs: List<TabItemConfig>,
@@ -1187,10 +1207,10 @@ private fun DynamicDrawerSheet(
                     Column {
                         Text(stringResource(R.string.action_app_updater))
                         Text(
-                            text = if (availableUpdateVersion.isNotBlank()) {
-                                "New release v$availableUpdateVersion available"
+                            text = if (availableUpdateLabel.isNotBlank()) {
+                                "Available: $availableUpdateLabel"
                             } else {
-                                "Installed v$installedVersionName • Check GitHub & Panel"
+                                "Installed: $installedVersionLabel"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1198,7 +1218,7 @@ private fun DynamicDrawerSheet(
                     }
                 },
                 selected = false,
-                badge = if (availableUpdateVersion.isNotBlank()) {
+                badge = if (availableUpdateLabel.isNotBlank()) {
                     { Badge { Text("NEW") } }
                 } else null,
                 icon = {

@@ -62,7 +62,8 @@ data class AppUpdaterUiState(
     val checkError: String? = null,
     val downloadProgress: ApkDownloadProgress = ApkDownloadProgress.Idle,
     val needsInstallPermissionPrompt: Boolean = false,
-    val dismissedBannerVersion: String = ""
+    val dismissedBannerVersion: String = "",
+    val dismissedBannerVersionCode: Long = 0L
 )
 
 data class WebPulseUiState(
@@ -146,7 +147,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             val agentCreds = credentialStore.getCredentials(RoleCredentialStore.ROLE_AGENT)
             val customerCreds = credentialStore.getCredentials(RoleCredentialStore.ROLE_CUSTOMER)
             val effectiveTenant = stored.activeTenantId.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
-            val installedVer = appUpdaterService.getInstalledVersion()
+            val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
+            val dismissedBannerCode = appUpdaterService.getDismissedBannerVersionCode()
 
             val initialUrl = initialConfig.navigation.bottomTabs.firstOrNull()?.url
                 ?: initialConfig.baseUrl
@@ -173,7 +175,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     lastCapturedLocation = stored.lastCapturedLocation,
                     updater = it.updater.copy(
                         installedVersionName = installedVer.versionName,
-                        installedVersionCode = installedVer.versionCode
+                        installedVersionCode = installedVer.versionCode,
+                        dismissedBannerVersionCode = dismissedBannerCode
                     )
                 )
             }
@@ -246,7 +249,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openAppUpdater(triggerCheck: Boolean = true) {
-        val installedVer = appUpdaterService.getInstalledVersion()
+        val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
         _uiState.update {
             it.copy(
                 updater = it.updater.copy(
@@ -280,10 +283,14 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     fun dismissUpdateBanner() {
         val info = _uiState.value.updater.updateInfo ?: return
         if (info.forceUpdate) return
+        if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
+            appUpdaterService.saveDismissedBannerVersionCode(info.remoteVersionCode)
+        }
         _uiState.update {
             it.copy(
                 updater = it.updater.copy(
-                    dismissedBannerVersion = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                    dismissedBannerVersion = "${info.remoteVersionName}_${info.remoteVersionCode}",
+                    dismissedBannerVersionCode = if (info.hasRemoteVersionCode) info.remoteVersionCode else it.updater.dismissedBannerVersionCode
                 )
             )
         }
@@ -296,7 +303,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch {
             val state = _uiState.value
-            val installedVer = appUpdaterService.getInstalledVersion()
+            val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
             _uiState.update {
                 it.copy(
                     updater = it.updater.copy(
@@ -318,16 +325,55 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             when (result) {
                 is UpdateCheckResult.Success -> {
                     val info = result.info
-                    val versionKey = "${info.remoteVersionName}_${info.remoteVersionCode}"
-                    val shouldAutoOpen = openDialogIfUpdateFound &&
-                        info.isUpdateAvailable &&
-                        (info.forceUpdate || userInitiated || hasPromptedVersionKey != versionKey)
-                    if (shouldAutoOpen && info.isUpdateAvailable) {
-                        hasPromptedVersionKey = versionKey
+                    val isAlreadyInstalled = !info.isUpdateAvailable ||
+                        (info.hasRemoteVersionCode && info.remoteVersionCode > 0L &&
+                            installedVer.versionCode >= info.remoteVersionCode)
+
+                    if (isAlreadyInstalled) {
+                        val upToDateInfo = info.copy(
+                            isUpdateAvailable = false,
+                            forceUpdate = false
+                        )
+                        _uiState.update {
+                            it.copy(
+                                updater = it.updater.copy(
+                                    installedVersionName = installedVer.versionName,
+                                    installedVersionCode = installedVer.versionCode,
+                                    isChecking = false,
+                                    updateInfo = upToDateInfo,
+                                    checkError = null,
+                                    downloadProgress = ApkDownloadProgress.Idle,
+                                    needsInstallPermissionPrompt = false,
+                                    showDialog = userInitiated
+                                )
+                            )
+                        }
+                        return@launch
                     }
+
+                    val versionKey = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                    val lastPromptedCode = appUpdaterService.getLastPromptedVersionCode()
+                    val alreadyPrompted = if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
+                        lastPromptedCode >= info.remoteVersionCode
+                    } else {
+                        hasPromptedVersionKey == versionKey
+                    }
+
+                    val shouldAutoOpen = openDialogIfUpdateFound &&
+                        (info.forceUpdate || userInitiated || !alreadyPrompted)
+
+                    if (shouldAutoOpen) {
+                        hasPromptedVersionKey = versionKey
+                        if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
+                            appUpdaterService.saveLastPromptedVersionCode(info.remoteVersionCode)
+                        }
+                    }
+
                     _uiState.update {
                         it.copy(
                             updater = it.updater.copy(
+                                installedVersionName = installedVer.versionName,
+                                installedVersionCode = installedVer.versionCode,
                                 isChecking = false,
                                 updateInfo = info,
                                 checkError = null,
@@ -713,6 +759,39 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
     fun syncOnResume() {
         val current = _uiState.value
+        val liveInstalled = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
+        val existingInfo = current.updater.updateInfo
+        if (existingInfo != null &&
+            existingInfo.hasRemoteVersionCode &&
+            existingInfo.remoteVersionCode > 0L &&
+            liveInstalled.versionCode >= existingInfo.remoteVersionCode
+        ) {
+            // Immediately clear any stale update banner or dialog once the updated APK is installed
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        installedVersionName = liveInstalled.versionName,
+                        installedVersionCode = liveInstalled.versionCode,
+                        updateInfo = existingInfo.copy(isUpdateAvailable = false, forceUpdate = false),
+                        showDialog = false,
+                        downloadProgress = ApkDownloadProgress.Idle,
+                        needsInstallPermissionPrompt = false
+                    )
+                )
+            }
+        } else if (liveInstalled.versionCode != current.updater.installedVersionCode ||
+            liveInstalled.versionName != current.updater.installedVersionName
+        ) {
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        installedVersionName = liveInstalled.versionName,
+                        installedVersionCode = liveInstalled.versionCode
+                    )
+                )
+            }
+        }
+
         if (current.isBooting || current.isSwitchingRole || current.remoteEndpointUrl.isBlank()) return
         syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
     }
