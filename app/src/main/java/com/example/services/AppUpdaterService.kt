@@ -150,45 +150,63 @@ class AppUpdaterService(private val context: Context) {
         )
 
         /**
-         * Parses semantic version parts (major.minor.patch...), stripping any leading `v` or `V`.
-         * Example: `"v1.0.9"` -> `[1, 0, 9]`, `"1.0.9"` -> `[1, 0, 9]`.
+         * Normalizes a version string by trimming whitespace and stripping any leading "v" or "V"
+         * (e.g., " v1.10 " -> "1.10", "V1.10.1" -> "1.10.1").
          */
-        fun parseSemVerParts(raw: String?): List<Long> {
-            val cleaned = raw?.trim().orEmpty().removePrefix("v").removePrefix("V").trim()
-            val core = Regex("""\d+(?:\.\d+)*""").find(cleaned)?.value ?: return emptyList()
-            val parts = core.split(".").mapNotNull { it.toLongOrNull() }.toMutableList()
-            while (parts.size > 1 && parts.last() == 0L) {
-                parts.removeAt(parts.lastIndex)
-            }
-            return parts
+        fun normalizeVersionName(raw: String?): String {
+            return raw
+                ?.trim()
+                .orEmpty()
+                .replaceFirst(Regex("""^[vV]+\s*"""), "")
+                .trim()
         }
 
         /**
-         * Compares two semantic version strings numerically segment by segment.
-         * Returns > 0 if [remoteVersionName] is strictly newer than [currentVersionName],
-         * 0 if equal (e.g. `"1.0.9"` vs `"v1.0.9"` or `"1.0"` vs `"1.0.0"`),
-         * and < 0 if older (e.g. `"1.0.8"` vs `"1.0.9"`).
+         * Splits a normalized version string by "." into integer segments from left to right
+         * (e.g., "1.10" -> [1, 10], "1.9" -> [1, 9], "1.10.1" -> [1, 10, 1]).
          */
-        fun compareSemVer(remoteVersionName: String?, currentVersionName: String?): Int {
-            val rParts = parseSemVerParts(remoteVersionName)
-            val cParts = parseSemVerParts(currentVersionName)
-            if (rParts.isEmpty() || cParts.isEmpty()) return 0
-            val maxLen = maxOf(rParts.size, cParts.size)
-            for (i in 0 until maxLen) {
-                val rv = rParts.getOrElse(i) { 0L }
-                val cv = cParts.getOrElse(i) { 0L }
-                if (rv != cv) return rv.compareTo(cv)
+        fun parseVersionSegments(raw: String?): List<Int> {
+            val normalized = normalizeVersionName(raw)
+            if (normalized.isBlank()) return emptyList()
+            val dottedCore = Regex("""\d+(?:\.\d+)*""").find(normalized)?.value ?: return emptyList()
+            return dottedCore.split(".").mapNotNull { it.toIntOrNull() }
+        }
+
+        /**
+         * Compares two version strings numerically segment by segment from left to right.
+         * Never uses raw string comparison or float parsing (so "1.10" > "1.9" and "v1.10" == "1.10").
+         * Returns > 0 if [remoteVersionName] is strictly newer than [installedVersionName],
+         * 0 if equal (including trailing-zero equivalents like "1.10.0" vs "1.10"),
+         * and < 0 if [remoteVersionName] is older.
+         */
+        fun compareVersionSegments(remoteVersionName: String?, installedVersionName: String?): Int {
+            val remoteSegments = parseVersionSegments(remoteVersionName)
+            val installedSegments = parseVersionSegments(installedVersionName)
+            if (remoteSegments.isEmpty() || installedSegments.isEmpty()) return 0
+
+            val maxLen = maxOf(remoteSegments.size, installedSegments.size)
+            for (index in 0 until maxLen) {
+                val remoteVal = remoteSegments.getOrElse(index) { 0 }
+                val installedVal = installedSegments.getOrElse(index) { 0 }
+                if (remoteVal != installedVal) {
+                    return remoteVal.compareTo(installedVal)
+                }
             }
             return 0
         }
 
+        fun compareSemVer(remoteVersionName: String?, currentVersionName: String?): Int {
+            return compareVersionSegments(remoteVersionName, currentVersionName)
+        }
+
         /**
          * Strict update eligibility helper:
-         * - Always parses semantic version parts (`major.minor.patch`, stripping leading `v`/`V`).
-         * - If `remoteVersionCode` is explicitly provided and > 0, requires BOTH:
-         *   `remoteVersionCode > currentVersionCode` AND `compareSemVer(remoteVersionName, currentVersionName) > 0`.
-         * - If `remoteVersionCode` is NOT explicitly provided, compares semantic version parts numerically:
-         *   requires `compareSemVer(remoteVersionName, currentVersionName) > 0`.
+         * - Normalizes both version names (trim + strip leading "v"/"V").
+         * - If `installedVersionName == remoteVersionName` OR `compareVersionSegments(remote, installed) <= 0`:
+         *   the app is ALREADY UP TO DATE -> strictly returns `false`.
+         * - Do NOT trust `remoteVersionCode` if `remoteVersionCode <= 0`.
+         * - Only returns `true` when `compareVersionSegments(remote, installed) > 0`
+         *   (and if an explicit `remoteVersionCode > 0` is provided, also requires `remoteVersionCode > currentVersionCode`).
          */
         fun isStrictUpdateAvailable(
             currentVersionName: String,
@@ -197,8 +215,13 @@ class AppUpdaterService(private val context: Context) {
             remoteVersionCode: Long,
             hasExplicitRemoteVersionCode: Boolean
         ): Boolean {
-            val semVerIsStrictlyNewer = compareSemVer(remoteVersionName, currentVersionName) > 0
-            if (!semVerIsStrictlyNewer) return false
+            val normInstalled = normalizeVersionName(currentVersionName)
+            val normRemote = normalizeVersionName(remoteVersionName)
+            if (normInstalled.isBlank() || normRemote.isBlank()) return false
+
+            if (normInstalled.equals(normRemote, ignoreCase = true)) return false
+            val segmentCmp = compareVersionSegments(normRemote, normInstalled)
+            if (segmentCmp <= 0) return false
 
             return if (hasExplicitRemoteVersionCode && remoteVersionCode > 0L) {
                 remoteVersionCode > currentVersionCode
@@ -267,7 +290,7 @@ class AppUpdaterService(private val context: Context) {
                 @Suppress("DEPRECATION")
                 pkgInfo.versionCode.toLong()
             }
-            val cleanName = normalizeDisplayVersionName(pkgInfo.versionName)
+            val cleanName = normalizeVersionName(pkgInfo.versionName).ifBlank { "1.0" }
             InstalledAppVersion(
                 versionName = cleanName,
                 versionCode = code.coerceAtLeast(1L)
@@ -457,13 +480,19 @@ class AppUpdaterService(private val context: Context) {
             if (hasLiveSyncedPanel) config.releaseInfo else null
         }
 
-        if (livePanelRelease != null) {
+        // Only treat app-config.php releaseInfo as a standalone APK update candidate when it actually
+        // specifies a trusted downloadable APK URL (prevents panel configVersion like "3.0.1" from
+        // triggering false APK update popups when GitHub's installed APK is e.g. "1.10").
+        val panelCandidate = livePanelRelease?.let {
             buildPanelCandidate(
-                release = livePanelRelease,
+                release = it,
                 appName = config.appName,
                 panelEndpointUrl = panelEndpointUrl,
                 fallbackPage = fallbackPage
-            )?.let { candidates += it }
+            )
+        }
+        if (panelCandidate != null && panelCandidate.apkUrl.isNotBlank()) {
+            candidates += panelCandidate
         }
 
         // 2. Live no-cache fetch of latest GitHub Release
@@ -490,7 +519,7 @@ class AppUpdaterService(private val context: Context) {
             )
         }
 
-        // Filter candidates strictly using semantic version AND explicit versionCode rules
+        // Filter candidates strictly using numeric segment SemVer AND explicit versionCode rules
         val strictlyNewerCandidates = candidates.filter { candidate ->
             isStrictUpdateAvailable(
                 currentVersionName = installed.versionName,
@@ -531,8 +560,12 @@ class AppUpdaterService(private val context: Context) {
 
         // Pick the newest genuine release and merge companion metadata (APK URL, notes, code) if both sources match
         val primary = pickHighestCandidate(strictlyNewerCandidates)!!
-        val sameVersionPeers = candidates.filter {
-            it !== primary && compareSemVer(it.versionName, primary.versionName) == 0
+        val allPeers = buildList {
+            addAll(candidates)
+            if (panelCandidate != null && panelCandidate !in candidates) add(panelCandidate)
+        }
+        val sameVersionPeers = allPeers.filter {
+            it !== primary && compareVersionSegments(it.versionName, primary.versionName) == 0
         }
 
         val mergedApkUrl = primary.apkUrl.ifBlank {
@@ -797,8 +830,8 @@ class AppUpdaterService(private val context: Context) {
     ): ReleaseCandidate? {
         val rawVerName = release.versionName.trim()
         if (rawVerName.isBlank()) return null
-        val cleanVerName = normalizeDisplayVersionName(rawVerName)
-        if (parseSemVerParts(cleanVerName).isEmpty()) return null
+        val cleanVerName = normalizeVersionName(rawVerName)
+        if (parseVersionSegments(cleanVerName).isEmpty()) return null
 
         val explicitCode = release.versionCode.toLong()
         val panelApkUrl = release.apkUrl.takeIf { isTrustedApkDownloadUrl(it, panelEndpointUrl) }.orEmpty()
@@ -930,7 +963,7 @@ class AppUpdaterService(private val context: Context) {
     private fun pickHighestCandidate(candidates: List<ReleaseCandidate>): ReleaseCandidate? {
         if (candidates.isEmpty()) return null
         return candidates.reduce { best, current ->
-            val semVerCmp = compareSemVer(current.versionName, best.versionName)
+            val semVerCmp = compareVersionSegments(current.versionName, best.versionName)
             when {
                 semVerCmp > 0 -> current
                 semVerCmp < 0 -> best
@@ -957,22 +990,17 @@ class AppUpdaterService(private val context: Context) {
         }
     }
 
-    private fun normalizeDisplayVersionName(raw: String?): String {
-        val cleaned = raw?.trim().orEmpty().removePrefix("v").removePrefix("V").trim()
-        return cleaned.ifBlank { "1.0" }
-    }
-
     private fun extractCleanVersionName(tagName: String, releaseName: String): String {
         val raw = tagName.ifBlank { releaseName }.trim()
-        val stripped = raw.removePrefix("v").removePrefix("V").trim()
-        val semverMatch = Regex("""(\d+(?:\.\d+){0,3})""").find(stripped)
-        return semverMatch?.groupValues?.get(1) ?: stripped.ifBlank { "1.0" }
+        val normalized = normalizeVersionName(raw)
+        val semverMatch = Regex("""(\d+(?:\.\d+){0,3})""").find(normalized)
+        return semverMatch?.groupValues?.get(1) ?: normalized.ifBlank { "1.0" }
     }
 
     /**
-     * Extracts an explicit integer Android `versionCode` from GitHub release metadata if present
-     * (e.g., `versionCode: 109`, `version_code=109`, `build-109`, `vc109`, or pure integer tag `v12`).
-     * Returns null if only a semver tag is present (so semantic version comparison applies cleanly).
+     * Extracts an explicit integer Android `versionCode` from GitHub release metadata ONLY when
+     * unambiguously labelled (`versionCode: 110`, `version_code=110`, `buildCode: 110`) or when
+     * the tag itself is a pure integer (`v12`). Never guesses from generic prose words like "build".
      */
     private fun extractExplicitVersionCode(
         tagName: String,
@@ -982,7 +1010,7 @@ class AppUpdaterService(private val context: Context) {
     ): Long? {
         val combined = "$tagName\n$releaseName\n$apkFileName\n$bodyNotes"
         val explicitLabelled = Regex(
-            pattern = """(?:versionCode|version_code|build[\s_-]?code|vc|build)[\s:=#-]*(\d{1,7})\b""",
+            pattern = """(?:versionCode|version_code|buildCode|build_code)[\s:=#-]*(\d{1,7})\b""",
             option = RegexOption.IGNORE_CASE
         ).find(combined)?.groupValues?.getOrNull(1)?.toLongOrNull()
         if (explicitLabelled != null && explicitLabelled > 0L) {

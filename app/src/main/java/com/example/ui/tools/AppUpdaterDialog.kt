@@ -251,19 +251,19 @@ fun AppUpdaterDialog(
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.14f)
                         )
 
+                        val cleanInstalledName = AppUpdaterService.normalizeVersionName(installedVersionName)
+                            .ifBlank { installedVersionName }
+                        val cleanRemoteName = AppUpdaterService.normalizeVersionName(info.remoteVersionName)
+                            .ifBlank { info.remoteVersionName }
+
                         VersionDetailRow(
-                            label = "Current Version:",
-                            value = "$installedVersionName (Code: $installedVersionCode)",
+                            label = "Current Installed Version:",
+                            value = cleanInstalledName,
                             valueColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                         )
-                        val newVersionText = if (info.remoteVersionCode > 0L) {
-                            "${info.remoteVersionName} (Code: ${info.remoteVersionCode})"
-                        } else {
-                            info.remoteVersionName
-                        }
                         VersionDetailRow(
-                            label = "New Version:",
-                            value = newVersionText,
+                            label = "New Available Version:",
+                            value = cleanRemoteName,
                             valueColor = MaterialTheme.colorScheme.primary,
                             boldValue = true
                         )
