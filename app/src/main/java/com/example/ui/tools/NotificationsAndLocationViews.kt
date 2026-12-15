@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.services.AppUpdaterService
 import com.example.services.EmergencyAlertManager
 import com.example.services.LocationCollector
 import com.example.ui.theme.StatusError
@@ -299,9 +300,15 @@ fun NotificationsPanelView(
             }
         }
 
-        // Authoritative GitHub Release App Update Card (shown ONLY when releaseVersionCode > installedVersionCode)
+        // Strictly guarded App Update Card (shown ONLY when a genuinely newer version exists)
         val pendingAppUpdate = uiState.updater.updateInfo?.takeIf { info ->
-            info.isUpdateAvailable && info.remoteVersionCode > uiState.updater.installedVersionCode
+            info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
+                currentVersionName = uiState.updater.installedVersionName,
+                currentVersionCode = uiState.updater.installedVersionCode,
+                remoteVersionName = info.remoteVersionName,
+                remoteVersionCode = info.remoteVersionCode,
+                hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+            )
         }
         if (pendingAppUpdate != null) {
             Card(
@@ -326,7 +333,8 @@ fun NotificationsPanelView(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.SystemUpdate,
@@ -334,8 +342,8 @@ fun NotificationsPanelView(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "New App Update Available",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ",
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -353,17 +361,16 @@ fun NotificationsPanelView(
                     }
 
                     Text(
-                        text = "Installed: ${pendingAppUpdate.formattedInstalledVersion()} → New: ${pendingAppUpdate.formattedAvailableVersion()}",
+                        text = "Current Version: ${pendingAppUpdate.formattedCurrentVersion()}\nNew Version: ${pendingAppUpdate.formattedNewVersion()}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
 
-                    if (pendingAppUpdate.releaseNotes.isNotBlank()) {
+                    pendingAppUpdate.resolvedChangelogLines().take(4).forEach { line ->
                         Text(
-                            text = pendingAppUpdate.releaseNotes,
+                            text = "• $line",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f),
-                            maxLines = 5
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
                         )
                     }
 

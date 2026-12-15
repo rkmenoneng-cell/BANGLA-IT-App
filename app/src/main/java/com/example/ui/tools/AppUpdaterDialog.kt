@@ -15,15 +15,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +45,7 @@ import com.example.R
 import com.example.model.RemoteAppConfig
 import com.example.services.ApkDownloadProgress
 import com.example.services.AppUpdateInfo
+import com.example.services.AppUpdaterService
 import com.example.ui.components.DynamicAppLogo
 import java.util.Locale
 
@@ -58,6 +56,15 @@ fun AppUpdateAvailableBanner(
     onDismissBanner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strictlyNewer = updateInfo.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
+        currentVersionName = updateInfo.installedVersionName,
+        currentVersionCode = updateInfo.installedVersionCode,
+        remoteVersionName = updateInfo.remoteVersionName,
+        remoteVersionCode = updateInfo.remoteVersionCode,
+        hasExplicitRemoteVersionCode = updateInfo.hasRemoteVersionCode
+    )
+    if (!strictlyNewer) return
+
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -80,16 +87,16 @@ fun AppUpdateAvailableBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "GitHub Release ${updateInfo.formattedAvailableVersion()}",
+                    text = stringResource(R.string.updater_new_version_banner_msg),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Installed: ${updateInfo.formattedInstalledVersion()}",
+                    text = "${updateInfo.formattedCurrentVersion()} → ${updateInfo.formattedNewVersion()}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -127,20 +134,29 @@ fun AppUpdaterDialog(
     config: RemoteAppConfig,
     installedVersionName: String,
     installedVersionCode: Long,
-    isChecking: Boolean,
     updateInfo: AppUpdateInfo?,
-    checkError: String?,
     downloadProgress: ApkDownloadProgress,
     needsInstallPermissionPrompt: Boolean,
-    onCheckNow: () -> Unit,
     onUpdateNow: () -> Unit,
     onOpenInstallPermissionSettings: () -> Unit,
     onOpenFallbackDownloadPage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val forceUpdate = updateInfo?.forceUpdate == true && updateInfo.isUpdateAvailable
+    // Strictly never render the update dialog unless a genuine newer version exists
+    val info = updateInfo ?: return
+    val isGenuineUpdate = info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
+        currentVersionName = installedVersionName,
+        currentVersionCode = installedVersionCode,
+        remoteVersionName = info.remoteVersionName,
+        remoteVersionCode = info.remoteVersionCode,
+        hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+    )
+    if (!isGenuineUpdate) return
+
+    val forceUpdate = info.forceUpdate
     val isDownloading = downloadProgress is ApkDownloadProgress.Downloading
     val canDismiss = !forceUpdate && !isDownloading
+    val changelogLines = info.resolvedChangelogLines()
 
     Dialog(
         onDismissRequest = { if (canDismiss) onDismiss() },
@@ -165,6 +181,7 @@ fun AppUpdaterDialog(
                     .padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // Header with app logo, title & badge
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -182,7 +199,7 @@ fun AppUpdaterDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.SystemUpdate,
+                                imageVector = Icons.Filled.NewReleases,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
@@ -194,199 +211,109 @@ fun AppUpdaterDialog(
                             )
                         }
                         Text(
-                            text = "Installed Version: $installedVersionName ($installedVersionCode)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = info.displayTagOrVersion(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
-                    if (updateInfo?.isUpdateAvailable == true) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (forceUpdate) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                        ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (forceUpdate) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    ) {
+                        Text(
+                            text = if (forceUpdate) "REQUIRED" else "NEW",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                // Clear Bengali update notification message
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.updater_new_version_banner_msg),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.14f)
+                        )
+
+                        VersionDetailRow(
+                            label = "Current Version:",
+                            value = "$installedVersionName (Code: $installedVersionCode)",
+                            valueColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        )
+                        val newVersionText = if (info.remoteVersionCode > 0L) {
+                            "${info.remoteVersionName} (Code: ${info.remoteVersionCode})"
+                        } else {
+                            info.remoteVersionName
+                        }
+                        VersionDetailRow(
+                            label = "New Version:",
+                            value = newVersionText,
+                            valueColor = MaterialTheme.colorScheme.primary,
+                            boldValue = true
+                        )
+
+                        val metaParts = buildList {
+                            if (info.apkSizeBytes > 0L) add(formatMegabytes(info.apkSizeBytes))
+                            if (info.publishedAt.isNotBlank()) add(info.publishedAt)
+                            if (info.sourceLabel.isNotBlank()) add(info.sourceLabel)
+                        }
+                        if (metaParts.isNotEmpty()) {
                             Text(
-                                text = if (forceUpdate) "REQUIRED" else "NEW",
+                                text = metaParts.joinToString(" • "),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
                             )
                         }
                     }
                 }
 
-                HorizontalDivider()
-
-                when {
-                    isChecking -> {
+                // What's New / Changes section (always includes fallback text if release notes are empty)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.updater_whats_new_label),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    changelogLines.forEach { change ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.8.dp)
-                            Column {
-                                Text(
-                                    text = "Checking GitHub Releases…",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Fetching latest APK release from rkmenoneng-cell/BANGLA-IT-App",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    checkError != null -> {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(
-                                        text = "Could not check for updates",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = checkError,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    updateInfo != null && updateInfo.isUpdateAvailable -> {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = updateInfo.releaseTitle.ifBlank { updateInfo.displayTagOrVersion() },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = MaterialTheme.colorScheme.secondaryContainer
-                                    ) {
-                                        Text(
-                                            text = updateInfo.displayTagOrVersion(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-                                }
-                                val sizePart = if (updateInfo.apkSizeBytes > 0L) {
-                                    " • ${formatMegabytes(updateInfo.apkSizeBytes)}"
-                                } else {
-                                    ""
-                                }
-                                val datePart = if (updateInfo.publishedAt.isNotBlank()) {
-                                    " • ${updateInfo.publishedAt}"
-                                } else {
-                                    ""
-                                }
-                                Text(
-                                    text = "Installed Version: ${updateInfo.formattedInstalledVersion()}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "Available Version: ${updateInfo.formattedAvailableVersion()}$sizePart$datePart",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-
-                        if (updateInfo.releaseNotes.isNotBlank()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 220.dp)
-                                    .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "Release Notes",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = updateInfo.releaseNotes,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    else -> {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = stringResource(R.string.updater_up_to_date),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = buildString {
-                                            append("Installed Version: $installedVersionName ($installedVersionCode)")
-                                            if (updateInfo != null) {
-                                                append("\nLatest Checked (${updateInfo.sourceLabel}): ${updateInfo.formattedAvailableVersion()}")
-                                            }
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
+                            Text(
+                                text = "•",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = change,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }
@@ -483,102 +410,81 @@ fun AppUpdaterDialog(
                     }
                 }
 
-                // Action buttons
-                if (updateInfo?.isUpdateAvailable == true) {
+                // Action buttons: Update Now & Later
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!forceUpdate) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            enabled = !isDownloading,
+                            modifier = Modifier
+                                .weight(0.85f)
+                                .testTag("updater_later_button")
+                        ) {
+                            Text(stringResource(R.string.updater_later))
+                        }
+                    }
                     Button(
                         onClick = onUpdateNow,
-                        enabled = !isDownloading && !isChecking,
+                        enabled = !isDownloading,
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1.3f)
                             .testTag("updater_update_now_button")
                     ) {
                         Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (updateInfo.apkDownloadUrl.isNotBlank()) {
-                                stringResource(R.string.updater_update_now)
-                            } else {
-                                stringResource(R.string.updater_open_release_page)
-                            }
+                        Text(stringResource(R.string.updater_update_now))
+                    }
+                }
+
+                if (info.fallbackPageUrl.isNotBlank()) {
+                    TextButton(
+                        onClick = { onOpenFallbackDownloadPage(info.fallbackPageUrl) },
+                        enabled = !isDownloading,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .testTag("updater_open_page_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
                         )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(
-                            onClick = { onOpenFallbackDownloadPage(updateInfo.fallbackPageUrl) },
-                            enabled = !isDownloading,
-                            modifier = Modifier.testTag("updater_open_page_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("GitHub Page")
-                        }
-
-                        if (!forceUpdate) {
-                            TextButton(
-                                onClick = onDismiss,
-                                enabled = !isDownloading,
-                                modifier = Modifier.testTag("updater_later_button")
-                            ) {
-                                Text(stringResource(R.string.updater_later))
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onCheckNow,
-                            enabled = !isChecking,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("updater_check_now_button")
-                        ) {
-                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Check Again")
-                        }
-                        Button(
-                            onClick = onDismiss,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("updater_close_button")
-                        ) {
-                            Text(stringResource(R.string.action_close))
-                        }
-                    }
-
-                    val fallbackUrl = updateInfo?.fallbackPageUrl
-                        ?: config.hybridAppUpdater.fallbackDownloadPageUrl
-                    if (fallbackUrl.isNotBlank()) {
-                        TextButton(
-                            onClick = { onOpenFallbackDownloadPage(fallbackUrl) },
-                            modifier = Modifier
-                                .align(Alignment.CenterHorizontally)
-                                .testTag("updater_open_page_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("View GitHub Releases")
-                        }
+                        Spacer(Modifier.width(4.dp))
+                        Text("GitHub Release Page")
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VersionDetailRow(
+    label: String,
+    value: String,
+    valueColor: Color,
+    boldValue: Boolean = false
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (boldValue) FontWeight.Bold else FontWeight.Medium,
+            color = valueColor
+        )
     }
 }
 

@@ -38,4 +38,7 @@
     <string name="updater_check_now">Check for Updates</string>
     <string name="updater_open_release_page">Open Download Page</string>
     <string name="updater_up_to_date">You are running the latest version.</string>
+    <string name="updater_new_version_banner_msg">নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ</string>
+    <string name="updater_whats_new_label">What\'s New / Changes</string>
+    <string name="updater_fallback_changelog">Bug fixes and performance improvements</string>
 </resources>

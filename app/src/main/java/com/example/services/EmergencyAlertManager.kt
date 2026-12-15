@@ -187,7 +187,14 @@ class EmergencyAlertManager(private val context: Context) {
 
     fun postAppUpdateNotification(info: AppUpdateInfo) {
         if (!hasNotificationPermission()) return
-        if (!info.isUpdateAvailable || info.remoteVersionCode <= info.installedVersionCode) return
+        val strictlyNewer = info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
+            currentVersionName = info.installedVersionName,
+            currentVersionCode = info.installedVersionCode,
+            remoteVersionName = info.remoteVersionName,
+            remoteVersionCode = info.remoteVersionCode,
+            hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+        )
+        if (!strictlyNewer) return
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -200,24 +207,19 @@ class EmergencyAlertManager(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val tagLabel = info.displayTagOrVersion()
-        val notesSnippet = info.releaseNotes
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        val notesSnippet = info.resolvedChangelogLines()
             .take(3)
             .joinToString(" • ")
             .take(220)
-            .ifBlank { "Tap to download and install the latest Bangla IT release directly." }
 
-        val title = "New Update Available: $tagLabel"
+        val title = "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ"
         val notification = NotificationCompat.Builder(context, CHANNEL_APP_UPDATE)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
-            .setContentText(notesSnippet)
+            .setContentText("New Version: ${info.formattedNewVersion()} • $notesSnippet")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "Installed: ${info.formattedInstalledVersion()} → New: ${info.formattedAvailableVersion()}\n$notesSnippet"
+                    "Current Version: ${info.formattedCurrentVersion()}\nNew Version: ${info.formattedNewVersion()}\n$notesSnippet"
                 )
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)

@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.NativeToolAction
+import com.example.services.AppUpdaterService
 import com.example.services.EmergencyAlertManager
 import com.example.ui.studio.StudioScreen
 import com.example.ui.theme.WebPulseTheme
@@ -107,18 +108,25 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Hybrid App Updater dialog (GitHub Releases + Panel releaseInfo)
-                    if (uiState.updater.showDialog && !uiState.isBooting && !uiState.showRoleOnboarding) {
+                    // In-App Update Popup: shown strictly ONLY when a genuinely newer version exists
+                    val pendingUpdateInfo = uiState.updater.updateInfo
+                    val hasStrictNewerUpdate = pendingUpdateInfo != null &&
+                        pendingUpdateInfo.isUpdateAvailable &&
+                        AppUpdaterService.isStrictUpdateAvailable(
+                            currentVersionName = uiState.updater.installedVersionName,
+                            currentVersionCode = uiState.updater.installedVersionCode,
+                            remoteVersionName = pendingUpdateInfo.remoteVersionName,
+                            remoteVersionCode = pendingUpdateInfo.remoteVersionCode,
+                            hasExplicitRemoteVersionCode = pendingUpdateInfo.hasRemoteVersionCode
+                        )
+                    if (uiState.updater.showDialog && hasStrictNewerUpdate && !uiState.isBooting && !uiState.showRoleOnboarding) {
                         AppUpdaterDialog(
                             config = uiState.activeConfig,
                             installedVersionName = uiState.updater.installedVersionName,
                             installedVersionCode = uiState.updater.installedVersionCode,
-                            isChecking = uiState.updater.isChecking,
-                            updateInfo = uiState.updater.updateInfo,
-                            checkError = uiState.updater.checkError,
+                            updateInfo = pendingUpdateInfo,
                             downloadProgress = uiState.updater.downloadProgress,
                             needsInstallPermissionPrompt = uiState.updater.needsInstallPermissionPrompt,
-                            onCheckNow = { viewModel.checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = true) },
                             onUpdateNow = viewModel::startUpdateDownloadAndInstall,
                             onOpenInstallPermissionSettings = viewModel::openInstallUnknownAppsSettings,
                             onOpenFallbackDownloadPage = viewModel::openUpdateFallbackPage,

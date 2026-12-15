@@ -118,6 +118,7 @@ import com.example.model.TabItemConfig
 import com.example.model.TabViewStyle
 import com.example.security.RoleCredentialStore
 import com.example.security.UrlValidator
+import com.example.services.AppUpdaterService
 import com.example.ui.components.DynamicAppLogo
 import com.example.ui.components.DynamicIconMapper
 import com.example.ui.tools.AppUpdateAvailableBanner
@@ -612,15 +613,18 @@ fun DynamicAppShellScreen(
                                             availableUpdate.remoteVersionCode > 0L &&
                                             uiState.updater.dismissedBannerVersionCode >= availableUpdate.remoteVersionCode)
                                     )
-                                val isAlreadyInstalled = availableUpdate != null &&
-                                    availableUpdate.hasRemoteVersionCode &&
-                                    availableUpdate.remoteVersionCode > 0L &&
-                                    uiState.updater.installedVersionCode >= availableUpdate.remoteVersionCode
-                                val showUpdateBanner = availableUpdate != null &&
+                                val isStrictlyNewer = availableUpdate != null &&
                                     availableUpdate.isUpdateAvailable &&
-                                    !isAlreadyInstalled &&
+                                    AppUpdaterService.isStrictUpdateAvailable(
+                                        currentVersionName = uiState.updater.installedVersionName,
+                                        currentVersionCode = uiState.updater.installedVersionCode,
+                                        remoteVersionName = availableUpdate.remoteVersionName,
+                                        remoteVersionCode = availableUpdate.remoteVersionCode,
+                                        hasExplicitRemoteVersionCode = availableUpdate.hasRemoteVersionCode
+                                    )
+                                val showUpdateBanner = isStrictlyNewer &&
                                     !uiState.updater.showDialog &&
-                                    (availableUpdate.forceUpdate || !isBannerDismissed)
+                                    (availableUpdate!!.forceUpdate || !isBannerDismissed)
                                 if (showUpdateBanner && availableUpdate != null) {
                                     AppUpdateAvailableBanner(
                                         updateInfo = availableUpdate,

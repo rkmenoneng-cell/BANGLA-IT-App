@@ -240,28 +240,38 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             restartAutoSyncPolling()
-            if (finalConfig.hybridAppUpdater.autoCheckOnLaunch) {
-                checkForAppUpdates(
-                    openDialogIfUpdateFound = true,
-                    userInitiated = false
-                )
-            }
+            // Automatically check for updates on every app launch/open (no-cache)
+            checkForAppUpdates(
+                openDialogIfUpdateFound = true,
+                userInitiated = false
+            )
         }
     }
 
     fun openAppUpdater(triggerCheck: Boolean = true) {
         val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
+        val existingInfo = _uiState.value.updater.updateInfo
+        val hasConfirmedUpdate = existingInfo != null &&
+            existingInfo.isUpdateAvailable &&
+            AppUpdaterService.isStrictUpdateAvailable(
+                currentVersionName = installedVer.versionName,
+                currentVersionCode = installedVer.versionCode,
+                remoteVersionName = existingInfo.remoteVersionName,
+                remoteVersionCode = existingInfo.remoteVersionCode,
+                hasExplicitRemoteVersionCode = existingInfo.hasRemoteVersionCode
+            )
+
         _uiState.update {
             it.copy(
                 updater = it.updater.copy(
                     installedVersionName = installedVer.versionName,
                     installedVersionCode = installedVer.versionCode,
-                    showDialog = true,
+                    showDialog = hasConfirmedUpdate,
                     checkError = null
                 )
             )
         }
-        if (triggerCheck) {
+        if (triggerCheck || !hasConfirmedUpdate) {
             checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = true)
         }
     }
@@ -311,8 +321,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         installedVersionName = installedVer.versionName,
                         installedVersionCode = installedVer.versionCode,
                         isChecking = true,
-                        checkError = null,
-                        showDialog = if (userInitiated) true else it.updater.showDialog
+                        checkError = null
                     )
                 )
             }
@@ -320,16 +329,27 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             val result = appUpdaterService.checkForUpdates(
                 config = state.activeConfig,
                 panelEndpointUrl = state.remoteEndpointUrl,
+                activeTenantId = state.activeTenantId.ifBlank { state.tenantId },
+                apiKey = state.apiKey,
                 hasLiveSyncedPanel = state.lastSyncEpochMillis > 0L
             )
 
             when (result) {
                 is UpdateCheckResult.Success -> {
                     val info = result.info
-                    val isAlreadyInstalled = !info.isUpdateAvailable ||
-                        info.remoteVersionCode <= installedVer.versionCode
+                    val isStrictlyNewer = info.isUpdateAvailable &&
+                        AppUpdaterService.isStrictUpdateAvailable(
+                            currentVersionName = installedVer.versionName,
+                            currentVersionCode = installedVer.versionCode,
+                            remoteVersionName = info.remoteVersionName,
+                            remoteVersionCode = info.remoteVersionCode,
+                            hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+                        )
 
-                    if (isAlreadyInstalled) {
+                    lastBackgroundUpdateCheckMillis = System.currentTimeMillis()
+
+                    if (!isStrictlyNewer) {
+                        // Already on latest version (or newer): strictly hide all update dialogs, banners & notifications
                         alertManager.cancelAppUpdateNotification()
                         val upToDateInfo = info.copy(
                             isUpdateAvailable = false,
@@ -345,33 +365,37 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                                     checkError = null,
                                     downloadProgress = ApkDownloadProgress.Idle,
                                     needsInstallPermissionPrompt = false,
-                                    showDialog = userInitiated
-                                )
+                                    showDialog = false
+                                ),
+                                snackbarMessage = if (userInitiated) {
+                                    "You are already on the latest version (${installedVer.versionName})"
+                                } else {
+                                    it.snackbarMessage
+                                }
                             )
                         }
                         return@launch
                     }
 
-                    // Brand-new GitHub release detected (releaseVersionCode > currentVersionCode):
+                    // Brand-new strictly newer release detected:
                     // Post high-priority OS update notification once per new release versionCode
-                    val lastNotifiedCode = appUpdaterService.getLastNotifiedVersionCode()
-                    if (info.remoteVersionCode > lastNotifiedCode) {
-                        alertManager.postAppUpdateNotification(info)
-                        appUpdaterService.saveLastNotifiedVersionCode(info.remoteVersionCode)
-                    }
-
-                    val versionKey = "${info.releaseTagName}_${info.remoteVersionCode}"
-                    val lastPromptedCode = appUpdaterService.getLastPromptedVersionCode()
-                    val alreadyPrompted = if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
-                        lastPromptedCode >= info.remoteVersionCode
+                    val notifyKeyCode = if (info.remoteVersionCode > 0L) {
+                        info.remoteVersionCode
                     } else {
-                        hasPromptedVersionKey == versionKey
+                        info.remoteVersionName.hashCode().toLong().and(0x7FFFFFFFL)
+                    }
+                    val lastNotifiedCode = appUpdaterService.getLastNotifiedVersionCode()
+                    if (notifyKeyCode > lastNotifiedCode) {
+                        alertManager.postAppUpdateNotification(info)
+                        appUpdaterService.saveLastNotifiedVersionCode(notifyKeyCode)
                     }
 
-                    val shouldAutoOpen = openDialogIfUpdateFound &&
-                        (info.forceUpdate || userInitiated || !alreadyPrompted)
+                    val versionKey = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                    val alreadyPromptedThisSession = hasPromptedVersionKey == versionKey
+                    val shouldShowDialog = openDialogIfUpdateFound &&
+                        (userInitiated || info.forceUpdate || !alreadyPromptedThisSession)
 
-                    if (shouldAutoOpen) {
+                    if (shouldShowDialog) {
                         hasPromptedVersionKey = versionKey
                         if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
                             appUpdaterService.saveLastPromptedVersionCode(info.remoteVersionCode)
@@ -386,15 +410,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                                 isChecking = false,
                                 updateInfo = info,
                                 checkError = null,
-                                showDialog = when {
-                                    userInitiated -> true
-                                    shouldAutoOpen -> true
-                                    else -> it.updater.showDialog
-                                }
+                                showDialog = if (shouldShowDialog) true else it.updater.showDialog
                             )
                         )
                     }
-                    lastBackgroundUpdateCheckMillis = System.currentTimeMillis()
                 }
 
                 is UpdateCheckResult.Error -> {
@@ -402,8 +421,14 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             updater = it.updater.copy(
                                 isChecking = false,
-                                checkError = if (userInitiated) result.message else null
-                            )
+                                checkError = if (userInitiated) result.message else null,
+                                showDialog = false
+                            ),
+                            snackbarMessage = if (userInitiated) {
+                                "Update check failed: ${result.message}"
+                            } else {
+                                it.snackbarMessage
+                            }
                         )
                     }
                 }
@@ -772,11 +797,16 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         val current = _uiState.value
         val liveInstalled = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
         val existingInfo = current.updater.updateInfo
-        if (existingInfo != null &&
-            existingInfo.hasRemoteVersionCode &&
-            existingInfo.remoteVersionCode > 0L &&
-            liveInstalled.versionCode >= existingInfo.remoteVersionCode
-        ) {
+        val stillStrictlyNewer = existingInfo != null &&
+            existingInfo.isUpdateAvailable &&
+            AppUpdaterService.isStrictUpdateAvailable(
+                currentVersionName = liveInstalled.versionName,
+                currentVersionCode = liveInstalled.versionCode,
+                remoteVersionName = existingInfo.remoteVersionName,
+                remoteVersionCode = existingInfo.remoteVersionCode,
+                hasExplicitRemoteVersionCode = existingInfo.hasRemoteVersionCode
+            )
+        if (existingInfo != null && !stillStrictlyNewer) {
             // Immediately clear any stale update banner, dialog, or OS notification once the updated APK is installed
             alertManager.cancelAppUpdateNotification()
             _uiState.update {
@@ -808,9 +838,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
         syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
 
         val now = System.currentTimeMillis()
-        if (current.activeConfig.hybridAppUpdater.autoCheckOnLaunch &&
-            now - lastBackgroundUpdateCheckMillis >= 5 * 60 * 1000L
-        ) {
+        if (now - lastBackgroundUpdateCheckMillis >= 5 * 60 * 1000L) {
             checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = false)
         }
     }
@@ -1479,13 +1507,6 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             )
         }
         evaluateRemoteAlerts(newConfig, isInitialBoot = false)
-        val releaseMetadataChanged =
-            newConfig.releaseInfo.versionCode != previousConfig.releaseInfo.versionCode ||
-                newConfig.releaseInfo.apkUrl != previousConfig.releaseInfo.apkUrl ||
-                newConfig.hybridAppUpdater != previousConfig.hybridAppUpdater
-        if (releaseMetadataChanged) {
-            checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = false)
-        }
     }
 
     private fun updatePanelMetadataInList(
