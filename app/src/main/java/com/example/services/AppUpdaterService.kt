@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.model.HybridAppUpdaterConfig
@@ -31,6 +32,7 @@ data class AppUpdateInfo(
     val isUpdateAvailable: Boolean,
     val installedVersionName: String,
     val installedVersionCode: Long,
+    val releaseTagName: String,
     val remoteVersionName: String,
     val remoteVersionCode: Long,
     val hasRemoteVersionCode: Boolean,
@@ -47,10 +49,15 @@ data class AppUpdateInfo(
 ) {
     fun formattedInstalledVersion(): String = "$installedVersionName ($installedVersionCode)"
 
-    fun formattedAvailableVersion(): String = if (hasRemoteVersionCode && remoteVersionCode > 0L) {
-        "$remoteVersionName ($remoteVersionCode)"
-    } else {
-        remoteVersionName
+    fun displayTagOrVersion(): String = releaseTagName.ifBlank { "v$remoteVersionName" }
+
+    fun formattedAvailableVersion(): String {
+        val label = releaseTagName.ifBlank { remoteVersionName }
+        return if (hasRemoteVersionCode && remoteVersionCode > 0L) {
+            "$label ($remoteVersionCode)"
+        } else {
+            label
+        }
     }
 }
 
@@ -71,29 +78,31 @@ sealed class ApkDownloadProgress {
     data class Error(val message: String) : ApkDownloadProgress()
 }
 
-private data class ReleaseCandidate(
+private data class GithubReleaseData(
+    val tagName: String,
     val versionName: String,
     val versionCode: Long,
-    val hasExplicitVersionCode: Boolean,
+    val isExplicitVersionCode: Boolean,
     val title: String,
     val notes: String,
     val publishedAt: String,
     val apkUrl: String,
     val apkFileName: String,
     val apkSizeBytes: Long,
-    val pageUrl: String,
-    val sourceLabel: String
+    val pageUrl: String
 )
 
 /**
- * Hybrid App Updater service:
+ * Authoritative GitHub Releases App Updater service:
  * - Reads live installed PackageInfo longVersionCode (API 28+) / versionCode fallback (API < 28) & versionName.
- * - Compares strictly by integer versionCode (`remoteVersionCode > currentVersionCode`) whenever an explicit
- *   remote versionCode is available, preventing string mismatch loops (e.g. "1.07" vs "3.1").
- * - Persists `installed_version_code`, `last_prompted_version_code`, and `dismissed_banner_version_code`
- *   in SharedPreferences so already-installed updates never re-trigger banners or dialogs.
- * - Uses cache-busted HTTPS requests (`_t=<timestamp>` + `Cache-Control: no-cache, no-store, must-revalidate`)
- *   against both `app-config.php` `releaseInfo` and GitHub Releases API.
+ * - Uses GitHub Releases (`https://api.github.com/repos/rkmenoneng-cell/BANGLA-IT-App/releases/latest`)
+ *   with cache-busting `?_t=<millis>` and `Cache-Control: no-cache, no-store, must-revalidate` as the
+ *   single authoritative source for APK versions and updates.
+ * - Strictly triggers updates ONLY when `releaseVersionCode > currentVersionCode` (preventing false prompts
+ *   and post-update loops).
+ * - Downloads the APK to app-specific external Downloads (`getExternalFilesDir(DIRECTORY_DOWNLOADS)`)
+ *   or `cacheDir/updates/` fallback and launches Android's standard in-place package installer via
+ *   `FileProvider` without calling `Intent.ACTION_DELETE`.
  */
 class AppUpdaterService(private val context: Context) {
 
@@ -106,9 +115,11 @@ class AppUpdaterService(private val context: Context) {
         private const val PREFS_NAME = "banglait_app_updater_prefs"
         private const val KEY_INSTALLED_VERSION_CODE = "installed_version_code"
         private const val KEY_LAST_PROMPTED_VERSION_CODE = "last_prompted_version_code"
+        private const val KEY_LAST_NOTIFIED_VERSION_CODE = "last_notified_version_code"
         private const val KEY_DISMISSED_BANNER_VERSION_CODE = "dismissed_banner_version_code"
 
-        private const val UPDATES_SUBDIR = "app_updates"
+        private const val CACHE_UPDATES_SUBDIR = "updates"
+        private const val LEGACY_CACHE_UPDATES_SUBDIR = "app_updates"
         private const val UPDATE_APK_FILENAME = "banglait-update.apk"
         private const val MAX_APK_SIZE_BYTES = 200L * 1024L * 1024L
 
@@ -173,7 +184,7 @@ class AppUpdaterService(private val context: Context) {
     /**
      * Reads live installed versionCode and compares against stored `installed_version_code`.
      * When the app has been upgraded to a newer versionCode, cleans up leftover APK files
-     * and resets stale prompt state cleanly.
+     * and advances stored prompt/notification markers cleanly.
      */
     fun syncInstalledVersionAndCleanupIfUpgraded(): InstalledAppVersion {
         val live = getInstalledVersion()
@@ -185,6 +196,9 @@ class AppUpdaterService(private val context: Context) {
             val editor = prefs.edit().putLong(KEY_INSTALLED_VERSION_CODE, live.versionCode)
             if (prefs.getLong(KEY_LAST_PROMPTED_VERSION_CODE, 0L) < live.versionCode) {
                 editor.putLong(KEY_LAST_PROMPTED_VERSION_CODE, live.versionCode)
+            }
+            if (prefs.getLong(KEY_LAST_NOTIFIED_VERSION_CODE, 0L) < live.versionCode) {
+                editor.putLong(KEY_LAST_NOTIFIED_VERSION_CODE, live.versionCode)
             }
             if (prefs.getLong(KEY_DISMISSED_BANNER_VERSION_CODE, 0L) <= live.versionCode) {
                 editor.remove(KEY_DISMISSED_BANNER_VERSION_CODE)
@@ -204,6 +218,16 @@ class AppUpdaterService(private val context: Context) {
         }
     }
 
+    fun getLastNotifiedVersionCode(): Long = prefs.getLong(KEY_LAST_NOTIFIED_VERSION_CODE, 0L)
+
+    fun saveLastNotifiedVersionCode(versionCode: Long) {
+        if (versionCode <= 0L) return
+        val existing = getLastNotifiedVersionCode()
+        if (versionCode > existing) {
+            prefs.edit().putLong(KEY_LAST_NOTIFIED_VERSION_CODE, versionCode).apply()
+        }
+    }
+
     fun getDismissedBannerVersionCode(): Long = prefs.getLong(KEY_DISMISSED_BANNER_VERSION_CODE, 0L)
 
     fun saveDismissedBannerVersionCode(versionCode: Long) {
@@ -211,12 +235,36 @@ class AppUpdaterService(private val context: Context) {
         prefs.edit().putLong(KEY_DISMISSED_BANNER_VERSION_CODE, versionCode).apply()
     }
 
+    private fun resolveUpdatesDirectory(): File {
+        val externalDownloads = runCatching {
+            appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
+        val chosen = externalDownloads ?: File(appContext.cacheDir, CACHE_UPDATES_SUBDIR)
+        if (!chosen.exists()) {
+            chosen.mkdirs()
+        }
+        return chosen
+    }
+
+    private fun allowedUpdateDirectories(): List<File> {
+        return buildList {
+            runCatching { appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) }
+                .getOrNull()
+                ?.let { add(it) }
+            add(File(appContext.cacheDir, CACHE_UPDATES_SUBDIR))
+            add(File(appContext.cacheDir, LEGACY_CACHE_UPDATES_SUBDIR))
+        }
+    }
+
     fun clearDownloadedApks() {
-        runCatching {
-            val updatesDir = File(appContext.cacheDir, UPDATES_SUBDIR)
-            if (updatesDir.exists() && updatesDir.isDirectory) {
-                updatesDir.listFiles()?.forEach { file ->
-                    runCatching { file.delete() }
+        allowedUpdateDirectories().forEach { dir ->
+            runCatching {
+                if (dir.exists() && dir.isDirectory) {
+                    dir.listFiles()?.forEach { file ->
+                        if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".part"))) {
+                            runCatching { file.delete() }
+                        }
+                    }
                 }
             }
         }
@@ -253,110 +301,69 @@ class AppUpdaterService(private val context: Context) {
         )
     }
 
+    /**
+     * Standard Android in-place APK installer via FileProvider (`Intent.ACTION_VIEW`).
+     * Never calls `Intent.ACTION_DELETE` — Android upgrades directly over the existing app
+     * when the APK shares the same `applicationId`, keystore signature, and higher `versionCode`.
+     */
     fun launchApkInstaller(apkFile: File): Result<Unit> {
         return runCatching {
-            val updatesDir = File(appContext.cacheDir, UPDATES_SUBDIR)
-            val canonicalBase = updatesDir.canonicalPath + File.separator
-            if (!apkFile.exists() || !apkFile.canonicalPath.startsWith(canonicalBase)) {
-                throw IllegalArgumentException("Update package file is missing or invalid.")
+            if (!apkFile.exists() || !apkFile.isFile) {
+                throw IllegalArgumentException("Update package file is missing.")
+            }
+            val canonicalApkPath = apkFile.canonicalPath
+            val isInAllowedDir = allowedUpdateDirectories().any { dir ->
+                val base = dir.canonicalPath + File.separator
+                canonicalApkPath.startsWith(base)
+            }
+            if (!isInAllowedDir) {
+                throw SecurityException("Update package file path is outside allowed storage.")
             }
             val apkUri = getApkContentUri(apkFile)
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             appContext.startActivity(installIntent)
         }
     }
 
+    /**
+     * Checks GitHub Releases (`releases/latest`) as the single authoritative APK version source.
+     * Triggers an update strictly when `releaseVersionCode > currentVersionCode`.
+     */
     suspend fun checkForUpdates(
         config: RemoteAppConfig,
         panelEndpointUrl: String,
-        hasLiveSyncedPanel: Boolean
+        hasLiveSyncedPanel: Boolean = true
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val installed = syncInstalledVersionAndCleanupIfUpgraded()
         val updaterCfg = config.hybridAppUpdater
         val fallbackPage = UrlValidator.sanitizeHttpsUrl(updaterCfg.fallbackDownloadPageUrl)
             ?: DEFAULT_FALLBACK_PAGE_URL
 
-        val candidates = mutableListOf<ReleaseCandidate>()
+        val githubResult = fetchLatestGithubRelease(
+            updaterCfg = updaterCfg,
+            config = config,
+            panelEndpointUrl = panelEndpointUrl
+        )
 
-        // 1. Evaluate releaseInfo from app-config.php (when panel synced live or provides an explicit APK URL)
-        val panelRelease = config.releaseInfo
-        val panelApkUrl = panelRelease.apkUrl.takeIf { isTrustedApkDownloadUrl(it, panelEndpointUrl) }.orEmpty()
-        val panelHasMeaningfulRelease = hasLiveSyncedPanel || panelApkUrl.isNotBlank()
-        if (panelHasMeaningfulRelease && (panelRelease.versionCode > 0 || panelRelease.versionName.isNotBlank())) {
-            val formattedNotes = buildString {
-                if (panelRelease.summary.isNotBlank()) {
-                    append(panelRelease.summary)
-                }
-                if (panelRelease.highlights.isNotEmpty()) {
-                    if (isNotEmpty()) append("\n\n")
-                    panelRelease.highlights.forEach { bullet ->
-                        append("• ").append(bullet).append("\n")
-                    }
-                }
-            }.trim()
-
-            val panelVerName = normalizeDisplayVersionName(panelRelease.versionName.ifBlank { config.configVersion })
-            val panelVerCode = panelRelease.versionCode.toLong()
-            candidates += ReleaseCandidate(
-                versionName = panelVerName,
-                versionCode = panelVerCode,
-                hasExplicitVersionCode = panelVerCode > 0L,
-                title = "${config.appName} v$panelVerName",
-                notes = formattedNotes,
-                publishedAt = panelRelease.releasedAt,
-                apkUrl = panelApkUrl,
-                apkFileName = if (panelApkUrl.isNotBlank()) {
-                    Uri.parse(panelApkUrl).lastPathSegment.orEmpty().ifBlank { "banglait-update.apk" }
-                } else {
-                    ""
-                },
-                apkSizeBytes = 0L,
-                pageUrl = fallbackPage,
-                sourceLabel = "Bangla IT Panel"
-            )
-        }
-
-        // 2. Evaluate latest GitHub Release when hybridAppUpdater.enabled == true
-        var githubError: String? = null
-        if (updaterCfg.enabled) {
-            fetchLatestGithubRelease(updaterCfg, panelEndpointUrl).fold(
-                onSuccess = { ghCandidate ->
-                    if (ghCandidate != null) {
-                        candidates += ghCandidate
-                    }
-                },
-                onFailure = { err ->
-                    githubError = err.localizedMessage ?: "Unable to reach GitHub Releases"
-                }
-            )
-        }
-
-        if (candidates.isEmpty() && githubError != null) {
+        val release = githubResult.getOrElse { err ->
             return@withContext UpdateCheckResult.Error(
-                message = githubError.orEmpty(),
+                message = err.localizedMessage ?: "Unable to reach GitHub Releases",
                 installed = installed
             )
         }
 
-        // Evaluate strictly which candidates are actually newer than the live installed app
-        val newerCandidates = candidates.filter { isCandidateNewer(it, installed) }
-        val activeCandidate = if (newerCandidates.isNotEmpty()) {
-            pickBestCandidate(newerCandidates)
-        } else {
-            // None are newer — still surface the latest checked source metadata cleanly with isUpdateAvailable = false
-            pickBestCandidate(candidates)
-        }
-
-        if (activeCandidate == null) {
+        if (release == null) {
+            clearDownloadedApks()
             return@withContext UpdateCheckResult.Success(
                 AppUpdateInfo(
                     isUpdateAvailable = false,
                     installedVersionName = installed.versionName,
                     installedVersionCode = installed.versionCode,
+                    releaseTagName = "v${installed.versionName}",
                     remoteVersionName = installed.versionName,
                     remoteVersionCode = installed.versionCode,
                     hasRemoteVersionCode = true,
@@ -367,36 +374,61 @@ class AppUpdaterService(private val context: Context) {
                     apkFileName = "",
                     apkSizeBytes = 0L,
                     fallbackPageUrl = fallbackPage,
-                    sourceLabel = if (updaterCfg.enabled) "GitHub Releases" else "Bangla IT Panel",
+                    sourceLabel = "GitHub Releases",
                     forceUpdate = false,
                     checkedAtMillis = System.currentTimeMillis()
                 )
             )
         }
 
-        val verifiedNewer = isCandidateNewer(activeCandidate, installed)
-        if (!verifiedNewer) {
-            // Already up to date (currentVersionCode >= remoteVersionCode): clean up any leftover cached APK
+        // Strict comparison: ONLY trigger an update when releaseVersionCode > currentVersionCode.
+        // When versionCode was synthesized from a semver tag (no explicit versionCode in release),
+        // also require the normalized versionName to be newer so same-version tags never loop.
+        val isNewerByCode = release.versionCode > installed.versionCode
+        val isUpdateAvailable = if (release.isExplicitVersionCode) {
+            isNewerByCode
+        } else {
+            isNewerByCode && compareNormalizedVersionNames(release.versionName, installed.versionName) > 0
+        }
+
+        if (!isUpdateAvailable) {
             clearDownloadedApks()
+        }
+
+        // Prefer the GitHub Release .apk asset; if none attached, allow trusted releaseInfo.apkUrl fallback
+        val effectiveApkUrl = release.apkUrl.ifBlank {
+            if (hasLiveSyncedPanel && isTrustedApkDownloadUrl(config.releaseInfo.apkUrl, panelEndpointUrl)) {
+                config.releaseInfo.apkUrl.trim()
+            } else {
+                ""
+            }
+        }
+        val effectiveApkName = release.apkFileName.ifBlank {
+            if (effectiveApkUrl.isNotBlank()) {
+                Uri.parse(effectiveApkUrl).lastPathSegment.orEmpty().ifBlank { UPDATE_APK_FILENAME }
+            } else {
+                ""
+            }
         }
 
         UpdateCheckResult.Success(
             AppUpdateInfo(
-                isUpdateAvailable = verifiedNewer,
+                isUpdateAvailable = isUpdateAvailable,
                 installedVersionName = installed.versionName,
                 installedVersionCode = installed.versionCode,
-                remoteVersionName = activeCandidate.versionName,
-                remoteVersionCode = activeCandidate.versionCode,
-                hasRemoteVersionCode = activeCandidate.hasExplicitVersionCode,
-                releaseTitle = activeCandidate.title.ifBlank { "${config.appName} v${activeCandidate.versionName}" },
-                releaseNotes = activeCandidate.notes,
-                publishedAt = activeCandidate.publishedAt,
-                apkDownloadUrl = activeCandidate.apkUrl,
-                apkFileName = activeCandidate.apkFileName,
-                apkSizeBytes = activeCandidate.apkSizeBytes,
-                fallbackPageUrl = activeCandidate.pageUrl.ifBlank { fallbackPage },
-                sourceLabel = activeCandidate.sourceLabel,
-                forceUpdate = verifiedNewer && updaterCfg.forceUpdate,
+                releaseTagName = release.tagName.ifBlank { "v${release.versionName}" },
+                remoteVersionName = release.versionName,
+                remoteVersionCode = release.versionCode,
+                hasRemoteVersionCode = release.versionCode > 0L,
+                releaseTitle = release.title.ifBlank { "${config.appName} ${release.tagName}" },
+                releaseNotes = release.notes,
+                publishedAt = release.publishedAt,
+                apkDownloadUrl = effectiveApkUrl,
+                apkFileName = effectiveApkName,
+                apkSizeBytes = release.apkSizeBytes,
+                fallbackPageUrl = release.pageUrl.ifBlank { fallbackPage },
+                sourceLabel = "GitHub Release",
+                forceUpdate = isUpdateAvailable && updaterCfg.forceUpdate,
                 checkedAtMillis = System.currentTimeMillis()
             )
         )
@@ -413,7 +445,7 @@ class AppUpdaterService(private val context: Context) {
             )
         }
 
-        val updatesDir = File(appContext.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
+        val updatesDir = resolveUpdatesDirectory()
         val targetFile = File(updatesDir, UPDATE_APK_FILENAME)
         val tempFile = File(updatesDir, "$UPDATE_APK_FILENAME.part")
         val canonicalBase = updatesDir.canonicalPath + File.separator
@@ -515,13 +547,14 @@ class AppUpdaterService(private val context: Context) {
 
     private fun fetchLatestGithubRelease(
         updaterCfg: HybridAppUpdaterConfig,
+        config: RemoteAppConfig,
         panelEndpointUrl: String
-    ): Result<ReleaseCandidate?> {
+    ): Result<GithubReleaseData?> {
         val baseApiUrl = updaterCfg.githubApiUrl
             .takeIf { UrlValidator.sanitizeHttpsUrl(it) != null && UrlValidator.extractHost(it) == "api.github.com" }
             ?: DEFAULT_GITHUB_API_URL
 
-        // Cache-busting timestamp on every GitHub Releases check so stale CDN/proxy responses never cause false prompts
+        // Cache-busting timestamp on every GitHub Releases check so stale CDN responses never cause false prompts
         val cacheBustedUrl = Uri.parse(baseApiUrl)
             .buildUpon()
             .appendQueryParameter("_t", System.currentTimeMillis().toString())
@@ -580,66 +613,31 @@ class AppUpdaterService(private val context: Context) {
                 }
 
                 val cleanedVersionName = extractCleanVersionName(tagName, releaseName)
-                val explicitCode = extractExplicitVersionCode(tagName, releaseName, bodyNotes, apkName)
+                val explicitFromRelease = extractExplicitVersionCode(tagName, releaseName, bodyNotes, apkName)
+                val matchingPanelCode = config.releaseInfo.versionCode.toLong().takeIf { panelCode ->
+                    panelCode > 0L &&
+                        config.releaseInfo.versionName.isNotBlank() &&
+                        compareNormalizedVersionNames(config.releaseInfo.versionName, cleanedVersionName) == 0
+                }
+                val resolvedExplicitCode = explicitFromRelease ?: matchingPanelCode
+                val derivedSemVerCode = deriveNumericVersionCodeFromSemVer(cleanedVersionName)
 
-                ReleaseCandidate(
+                val finalVersionCode = resolvedExplicitCode ?: derivedSemVerCode
+                val isExplicit = resolvedExplicitCode != null && resolvedExplicitCode > 0L
+
+                GithubReleaseData(
+                    tagName = tagName.ifBlank { "v$cleanedVersionName" },
                     versionName = cleanedVersionName,
-                    versionCode = explicitCode ?: 0L,
-                    hasExplicitVersionCode = explicitCode != null && explicitCode > 0L,
-                    title = releaseName.ifBlank { "Bangla IT v$cleanedVersionName" },
+                    versionCode = finalVersionCode,
+                    isExplicitVersionCode = isExplicit,
+                    title = releaseName.ifBlank { "Bangla IT ${tagName.ifBlank { "v$cleanedVersionName" }}" },
                     notes = bodyNotes,
                     publishedAt = publishedAt,
                     apkUrl = apkUrl,
                     apkFileName = apkName,
                     apkSizeBytes = apkSize,
-                    pageUrl = htmlUrl,
-                    sourceLabel = "GitHub Release"
+                    pageUrl = htmlUrl
                 )
-            }
-        }
-    }
-
-    /**
-     * Strict version comparison rule:
-     * 1. Whenever an explicit integer `versionCode` is available (`hasExplicitVersionCode && versionCode > 0`),
-     *    ONLY integer comparison (`remoteVersionCode > installedVersionCode`) decides whether an update exists.
-     *    If `installedVersionCode >= remoteVersionCode`, this strictly returns `false` so mismatched strings
-     *    like "1.07" vs "3.1" can NEVER trigger a post-update loop.
-     * 2. Only when a release has no integer `versionCode` (e.g., a GitHub tag with only semver like "v1.2.0"),
-     *    fall back to normalized numeric semver part comparison (`[1, 2, 0]` vs `[1, 0, 7]`).
-     */
-    private fun isCandidateNewer(candidate: ReleaseCandidate, installed: InstalledAppVersion): Boolean {
-        if (candidate.hasExplicitVersionCode && candidate.versionCode > 0L) {
-            return candidate.versionCode > installed.versionCode
-        }
-        return compareNormalizedVersionNames(candidate.versionName, installed.versionName) > 0
-    }
-
-    private fun pickBestCandidate(candidates: List<ReleaseCandidate>): ReleaseCandidate? {
-        if (candidates.isEmpty()) return null
-        return candidates.reduce { best, current ->
-            when {
-                // Prefer direct APK download when both have same versionCode or when comparing across sources
-                current.hasExplicitVersionCode && best.hasExplicitVersionCode -> {
-                    val cmpCode = current.versionCode.compareTo(best.versionCode)
-                    when {
-                        cmpCode > 0 -> current
-                        cmpCode < 0 -> best
-                        current.apkUrl.isNotBlank() && best.apkUrl.isBlank() -> current
-                        else -> best
-                    }
-                }
-                current.hasExplicitVersionCode && !best.hasExplicitVersionCode -> current
-                !current.hasExplicitVersionCode && best.hasExplicitVersionCode -> best
-                else -> {
-                    val cmpSemVer = compareNormalizedVersionNames(current.versionName, best.versionName)
-                    when {
-                        cmpSemVer > 0 -> current
-                        cmpSemVer < 0 -> best
-                        current.apkUrl.isNotBlank() && best.apkUrl.isBlank() -> current
-                        else -> best
-                    }
-                }
             }
         }
     }
@@ -672,8 +670,7 @@ class AppUpdaterService(private val context: Context) {
 
     /**
      * Extracts an explicit integer Android `versionCode` from GitHub release metadata if present
-     * (e.g., `versionCode: 12`, `version_code=12`, `build-12`, `vc12`, or pure integer tag `v12`).
-     * Returns null when only a semver string exists so we never invent inflated synthetic version codes.
+     * (e.g., `versionCode: 107`, `version_code=107`, `build-107`, `vc107`, or pure integer tag `v12`).
      */
     private fun extractExplicitVersionCode(
         tagName: String,
@@ -698,6 +695,42 @@ class AppUpdaterService(private val context: Context) {
         }
 
         return null
+    }
+
+    /**
+     * Derives a deterministic numeric versionCode from a semver/tag string when no explicit
+     * `versionCode` is specified in the release body/assets (e.g., `1.0.7` -> `107`, `1.07` -> `107`).
+     */
+    private fun deriveNumericVersionCodeFromSemVer(versionName: String): Long {
+        val cleaned = versionName.trim().removePrefix("v").removePrefix("V")
+        val core = Regex("""\d+(?:\.\d+)*""").find(cleaned)?.value ?: return 0L
+        val rawSegments = core.split(".")
+        val parts = rawSegments.mapNotNull { it.toLongOrNull() }
+        if (parts.isEmpty()) return 0L
+
+        return when (parts.size) {
+            1 -> parts[0]
+            2 -> {
+                val major = parts[0]
+                val minor = parts[1]
+                val minorStr = rawSegments[1]
+                if (minorStr.length >= 2 || minor >= 10L) {
+                    major * 100L + minor
+                } else {
+                    major * 100L + minor * 10L
+                }
+            }
+            else -> {
+                val major = parts[0]
+                val minor = parts[1]
+                val patch = parts[2]
+                if (minor < 10L && patch < 10L) {
+                    major * 100L + minor * 10L + patch
+                } else {
+                    major * 10000L + minor * 100L + patch
+                }
+            }
+        }.coerceAtLeast(1L)
     }
 
     /**

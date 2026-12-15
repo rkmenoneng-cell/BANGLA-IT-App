@@ -88,6 +88,7 @@ fun IspToolScreen(
     onUploadLocationNow: () -> Unit,
     onTriggerDemoEmergencyAlert: () -> Unit,
     onSyncNow: () -> Unit,
+    onOpenAppUpdater: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     BackHandler(onBack = onClose)
@@ -171,7 +172,8 @@ fun IspToolScreen(
                             onNavigateUrl(url)
                         },
                         onTriggerDemoEmergency = onTriggerDemoEmergencyAlert,
-                        onSyncNow = onSyncNow
+                        onSyncNow = onSyncNow,
+                        onOpenAppUpdater = onOpenAppUpdater
                     )
                 }
             }

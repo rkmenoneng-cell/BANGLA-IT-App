@@ -23,9 +23,12 @@ class EmergencyAlertManager(private val context: Context) {
     companion object {
         const val CHANNEL_EMERGENCY = "webpulse_emergency_alerts"
         const val CHANNEL_UPDATES = "webpulse_urgent_updates"
+        const val CHANNEL_APP_UPDATE = "webpulse_app_updates"
         const val NOTIFICATION_ID_EMERGENCY = 9001
+        const val NOTIFICATION_ID_APP_UPDATE = 9002
         const val EXTRA_OPEN_EMERGENCY = "open_emergency_popup"
         const val EXTRA_OPEN_NOTIFICATIONS = "open_notifications_panel"
+        const val EXTRA_OPEN_APP_UPDATER = "open_app_updater"
     }
 
     private var tts: TextToSpeech? = null
@@ -60,6 +63,17 @@ class EmergencyAlertManager(private val context: Context) {
                 description = "Important service notices and panel updates"
             }
             nm.createNotificationChannel(updatesChannel)
+
+            val appUpdateChannel = NotificationChannel(
+                CHANNEL_APP_UPDATE,
+                "App Updates (GitHub Releases)",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "High-priority alerts when a newer Bangla IT APK release is published"
+                enableVibration(true)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(appUpdateChannel)
         }
     }
 
@@ -168,6 +182,59 @@ class EmergencyAlertManager(private val context: Context) {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(item.id.hashCode(), notification)
+        }
+    }
+
+    fun postAppUpdateNotification(info: AppUpdateInfo) {
+        if (!hasNotificationPermission()) return
+        if (!info.isUpdateAvailable || info.remoteVersionCode <= info.installedVersionCode) return
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_APP_UPDATER, true)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            NOTIFICATION_ID_APP_UPDATE,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val tagLabel = info.displayTagOrVersion()
+        val notesSnippet = info.releaseNotes
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .take(3)
+            .joinToString(" • ")
+            .take(220)
+            .ifBlank { "Tap to download and install the latest Bangla IT release directly." }
+
+        val title = "New Update Available: $tagLabel"
+        val notification = NotificationCompat.Builder(context, CHANNEL_APP_UPDATE)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(notesSnippet)
+            .setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    "Installed: ${info.formattedInstalledVersion()} → New: ${info.formattedAvailableVersion()}\n$notesSnippet"
+                )
+            )
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_APP_UPDATE, notification)
+        }
+    }
+
+    fun cancelAppUpdateNotification() {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID_APP_UPDATE)
         }
     }
 

@@ -80,14 +80,14 @@ fun AppUpdateAvailableBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Available: ${updateInfo.formattedAvailableVersion()}",
+                    text = "GitHub Release ${updateInfo.formattedAvailableVersion()}",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Installed: ${updateInfo.formattedInstalledVersion()} • ${updateInfo.sourceLabel}",
+                    text = "Installed: ${updateInfo.formattedInstalledVersion()}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     maxLines = 1,
@@ -228,12 +228,12 @@ fun AppUpdaterDialog(
                             CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.8.dp)
                             Column {
                                 Text(
-                                    text = "Checking for new APK releases…",
+                                    text = "Checking GitHub Releases…",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Checking GitHub Releases & Bangla IT Control Panel",
+                                    text = "Fetching latest APK release from rkmenoneng-cell/BANGLA-IT-App",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -289,7 +289,7 @@ fun AppUpdaterDialog(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = updateInfo.releaseTitle.ifBlank { "Version ${updateInfo.remoteVersionName}" },
+                                        text = updateInfo.releaseTitle.ifBlank { updateInfo.displayTagOrVersion() },
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f)
@@ -299,7 +299,7 @@ fun AppUpdaterDialog(
                                         color = MaterialTheme.colorScheme.secondaryContainer
                                     ) {
                                         Text(
-                                            text = updateInfo.sourceLabel,
+                                            text = updateInfo.displayTagOrVersion(),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

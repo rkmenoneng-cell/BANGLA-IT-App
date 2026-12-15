@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
                             onUploadLocationNow = viewModel::uploadLastLocationToPanel,
                             onTriggerDemoEmergencyAlert = viewModel::triggerDemoEmergencyAlert,
                             onSyncNow = { viewModel.syncFromRemoteServer(showRebootSplash = false) },
+                            onOpenAppUpdater = { viewModel.openAppUpdater(triggerCheck = false) },
                             onShowMessage = viewModel::showMessage
                         )
 
@@ -170,10 +171,16 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingNotificationIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_NOTIFICATIONS, false)) {
-            viewModel.openTool(NativeToolAction.NOTIFICATIONS)
-        } else if (intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_EMERGENCY, false)) {
-            viewModel.syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
+        when {
+            intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_APP_UPDATER, false) -> {
+                viewModel.openAppUpdater(triggerCheck = viewModel.uiState.value.updater.updateInfo == null)
+            }
+            intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_NOTIFICATIONS, false) -> {
+                viewModel.openTool(NativeToolAction.NOTIFICATIONS)
+            }
+            intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_EMERGENCY, false) -> {
+                viewModel.syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
+            }
         }
     }
 }

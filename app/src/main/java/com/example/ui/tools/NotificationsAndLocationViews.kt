@@ -22,9 +22,11 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -245,7 +247,8 @@ fun NotificationsPanelView(
     uiState: WebPulseUiState,
     onOpenUrl: (String) -> Unit,
     onTriggerDemoEmergency: () -> Unit,
-    onSyncNow: () -> Unit
+    onSyncNow: () -> Unit,
+    onOpenAppUpdater: () -> Unit
 ) {
     val context = LocalContext.current
     val alertManager = remember(context) { EmergencyAlertManager(context) }
@@ -291,6 +294,88 @@ fun NotificationsPanelView(
                         Icon(Icons.Filled.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Allow Notifications")
+                    }
+                }
+            }
+        }
+
+        // Authoritative GitHub Release App Update Card (shown ONLY when releaseVersionCode > installedVersionCode)
+        val pendingAppUpdate = uiState.updater.updateInfo?.takeIf { info ->
+            info.isUpdateAvailable && info.remoteVersionCode > uiState.updater.installedVersionCode
+        }
+        if (pendingAppUpdate != null) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("notifications_app_update_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "New App Update Available",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        ) {
+                            Text(
+                                text = pendingAppUpdate.displayTagOrVersion(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Installed: ${pendingAppUpdate.formattedInstalledVersion()} → New: ${pendingAppUpdate.formattedAvailableVersion()}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+
+                    if (pendingAppUpdate.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = pendingAppUpdate.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f),
+                            maxLines = 5
+                        )
+                    }
+
+                    Button(
+                        onClick = onOpenAppUpdater,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("notifications_update_now_button")
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Update Now")
                     }
                 }
             }

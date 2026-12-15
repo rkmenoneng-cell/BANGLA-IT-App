@@ -124,6 +124,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     private var dismissedEmergencyIds: Set<String> = emptySet()
     private var readNotificationIds: Set<String> = emptySet()
     private var lastAutoLocationReportMillis: Long = 0L
+    private var lastBackgroundUpdateCheckMillis: Long = 0L
     private var hasPromptedVersionKey: String = ""
 
     init {
@@ -326,10 +327,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                 is UpdateCheckResult.Success -> {
                     val info = result.info
                     val isAlreadyInstalled = !info.isUpdateAvailable ||
-                        (info.hasRemoteVersionCode && info.remoteVersionCode > 0L &&
-                            installedVer.versionCode >= info.remoteVersionCode)
+                        info.remoteVersionCode <= installedVer.versionCode
 
                     if (isAlreadyInstalled) {
+                        alertManager.cancelAppUpdateNotification()
                         val upToDateInfo = info.copy(
                             isUpdateAvailable = false,
                             forceUpdate = false
@@ -351,7 +352,15 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         return@launch
                     }
 
-                    val versionKey = "${info.remoteVersionName}_${info.remoteVersionCode}"
+                    // Brand-new GitHub release detected (releaseVersionCode > currentVersionCode):
+                    // Post high-priority OS update notification once per new release versionCode
+                    val lastNotifiedCode = appUpdaterService.getLastNotifiedVersionCode()
+                    if (info.remoteVersionCode > lastNotifiedCode) {
+                        alertManager.postAppUpdateNotification(info)
+                        appUpdaterService.saveLastNotifiedVersionCode(info.remoteVersionCode)
+                    }
+
+                    val versionKey = "${info.releaseTagName}_${info.remoteVersionCode}"
                     val lastPromptedCode = appUpdaterService.getLastPromptedVersionCode()
                     val alreadyPrompted = if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
                         lastPromptedCode >= info.remoteVersionCode
@@ -385,6 +394,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                             )
                         )
                     }
+                    lastBackgroundUpdateCheckMillis = System.currentTimeMillis()
                 }
 
                 is UpdateCheckResult.Error -> {
@@ -480,9 +490,10 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     updater = it.updater.copy(
                         needsInstallPermissionPrompt = true
                     ),
-                    snackbarMessage = "Please enable \"Allow from this source\" to install the APK update."
+                    snackbarMessage = "Enable \"Allow from this source\" to install the update directly."
                 )
             }
+            openInstallUnknownAppsSettings()
             return
         }
         val launchRes = appUpdaterService.launchApkInstaller(apkFile)
@@ -766,7 +777,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             existingInfo.remoteVersionCode > 0L &&
             liveInstalled.versionCode >= existingInfo.remoteVersionCode
         ) {
-            // Immediately clear any stale update banner or dialog once the updated APK is installed
+            // Immediately clear any stale update banner, dialog, or OS notification once the updated APK is installed
+            alertManager.cancelAppUpdateNotification()
             _uiState.update {
                 it.copy(
                     updater = it.updater.copy(
@@ -794,6 +806,13 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
         if (current.isBooting || current.isSwitchingRole || current.remoteEndpointUrl.isBlank()) return
         syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
+
+        val now = System.currentTimeMillis()
+        if (current.activeConfig.hybridAppUpdater.autoCheckOnLaunch &&
+            now - lastBackgroundUpdateCheckMillis >= 5 * 60 * 1000L
+        ) {
+            checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = false)
+        }
     }
 
     private fun restartAutoSyncPolling() {
