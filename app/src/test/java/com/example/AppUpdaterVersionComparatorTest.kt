@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.model.GithubUpdatePushConfig
 import com.example.services.AppUpdaterService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,7 +35,6 @@ class AppUpdaterVersionComparatorTest {
 
     @Test
     fun isStrictUpdateAvailable_neverPromptsWhenSameOrOlderVersionInstalled() {
-        // Already on 1.10 matching remote v1.10 (even if remoteVersionCode is 110 vs installed 10)
         assertFalse(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -44,7 +44,6 @@ class AppUpdaterVersionComparatorTest {
                 hasExplicitRemoteVersionCode = true
             )
         )
-        // Already on 1.10 while remote is older 1.9
         assertFalse(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -54,7 +53,6 @@ class AppUpdaterVersionComparatorTest {
                 hasExplicitRemoteVersionCode = true
             )
         )
-        // Already on 1.10 while remote is 1.10.0 with no explicit versionCode
         assertFalse(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -68,7 +66,6 @@ class AppUpdaterVersionComparatorTest {
 
     @Test
     fun isStrictUpdateAvailable_promptsOnlyWhenStrictlyNewer() {
-        // Strictly newer semver without explicit remoteVersionCode (remoteVersionCode <= 0 ignored)
         assertTrue(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -78,7 +75,6 @@ class AppUpdaterVersionComparatorTest {
                 hasExplicitRemoteVersionCode = false
             )
         )
-        // Strictly newer semver AND higher explicit versionCode
         assertTrue(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -88,7 +84,6 @@ class AppUpdaterVersionComparatorTest {
                 hasExplicitRemoteVersionCode = true
             )
         )
-        // Newer semver but explicit versionCode is NOT higher -> false
         assertFalse(
             AppUpdaterService.isStrictUpdateAvailable(
                 currentVersionName = "1.10",
@@ -96,6 +91,77 @@ class AppUpdaterVersionComparatorTest {
                 remoteVersionName = "1.11",
                 remoteVersionCode = 11L,
                 hasExplicitRemoteVersionCode = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldShowAdminPush_enforcesActivePushIdDismissalAndInstalledVersion() {
+        val basePush = GithubUpdatePushConfig(
+            active = true,
+            pushId = "push_2026_12_15_01",
+            versionName = "1.11",
+            versionCode = 11,
+            apkUrl = "https://github.com/rkmenoneng-cell/BANGLA-IT-App/releases/download/v1.11/app-release.apk"
+        )
+
+        // Active fresh pushId for newer version -> shows popup
+        assertTrue(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush,
+                installedVersionName = "1.10",
+                installedVersionCode = 10L,
+                dismissedPushId = ""
+            )
+        )
+
+        // Inactive push -> NEVER shows popup
+        assertFalse(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush.copy(active = false),
+                installedVersionName = "1.10",
+                installedVersionCode = 10L,
+                dismissedPushId = ""
+            )
+        )
+
+        // Empty pushId -> NEVER shows popup
+        assertFalse(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush.copy(pushId = ""),
+                installedVersionName = "1.10",
+                installedVersionCode = 10L,
+                dismissedPushId = ""
+            )
+        )
+
+        // User tapped "Update Later" (dismissed_push_id == pushId) -> suppressed
+        assertFalse(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush,
+                installedVersionName = "1.10",
+                installedVersionCode = 10L,
+                dismissedPushId = "push_2026_12_15_01"
+            )
+        )
+
+        // Admin clicks "Push Update Message" again with a new pushId -> shows again
+        assertTrue(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush.copy(pushId = "push_2026_12_15_02"),
+                installedVersionName = "1.10",
+                installedVersionCode = 10L,
+                dismissedPushId = "push_2026_12_15_01"
+            )
+        )
+
+        // Already installed (1.11 == 1.11) -> suppressed even on new pushId
+        assertFalse(
+            AppUpdaterService.shouldShowAdminPush(
+                push = basePush.copy(pushId = "push_2026_12_15_03"),
+                installedVersionName = "1.11",
+                installedVersionCode = 11L,
+                dismissedPushId = ""
             )
         )
     }

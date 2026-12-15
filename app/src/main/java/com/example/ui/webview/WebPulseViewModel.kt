@@ -63,7 +63,9 @@ data class AppUpdaterUiState(
     val downloadProgress: ApkDownloadProgress = ApkDownloadProgress.Idle,
     val needsInstallPermissionPrompt: Boolean = false,
     val dismissedBannerVersion: String = "",
-    val dismissedBannerVersionCode: Long = 0L
+    val dismissedBannerVersionCode: Long = 0L,
+    val dismissedPushId: String = "",
+    val isManualDialogOpen: Boolean = false
 )
 
 data class WebPulseUiState(
@@ -150,6 +152,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             val effectiveTenant = stored.activeTenantId.ifBlank { DefaultControlServer.DEFAULT_TENANT_ID }
             val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
             val dismissedBannerCode = appUpdaterService.getDismissedBannerVersionCode()
+            val dismissedPushId = appUpdaterService.getDismissedPushId()
 
             val initialUrl = initialConfig.navigation.bottomTabs.firstOrNull()?.url
                 ?: initialConfig.baseUrl
@@ -177,7 +180,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     updater = it.updater.copy(
                         installedVersionName = installedVer.versionName,
                         installedVersionCode = installedVer.versionCode,
-                        dismissedBannerVersionCode = dismissedBannerCode
+                        dismissedBannerVersionCode = dismissedBannerCode,
+                        dismissedPushId = dismissedPushId
                     )
                 )
             }
@@ -186,6 +190,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
             val bootStartMs = System.currentTimeMillis()
             var finalConfig = initialConfig
+            var bootFetchCompleted = false
             if (stored.remoteEndpointUrl.isNotBlank() && stored.autoSyncOnLaunch) {
                 val bootFetch = withTimeoutOrNull(3000L) {
                     repository.fetchRemoteConfig(
@@ -193,6 +198,9 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                         apiKey = stored.apiKey,
                         tenantId = effectiveTenant
                     )
+                }
+                if (bootFetch != null) {
+                    bootFetchCompleted = true
                 }
                 if (bootFetch is FetchConfigResult.Success) {
                     finalConfig = bootFetch.config
@@ -240,26 +248,52 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             restartAutoSyncPolling()
-            // Automatically check for updates on every app launch/open (no-cache)
-            checkForAppUpdates(
-                openDialogIfUpdateFound = true,
-                userInitiated = false
-            )
+            // Do NOT show automatic update popups just by comparing version numbers on launch;
+            // update popups are controlled exclusively by admin `githubUpdatePush` in app-config.php.
+            evaluateGithubUpdatePush(finalConfig)
+
+            // If the initial 3s splash fetch timed out on a slow network, finish syncing live config in background.
+            if (stored.remoteEndpointUrl.isNotBlank() && stored.autoSyncOnLaunch && !bootFetchCompleted) {
+                syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
+            }
         }
     }
 
     fun openAppUpdater(triggerCheck: Boolean = true) {
+        val state = _uiState.value
         val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
-        val existingInfo = _uiState.value.updater.updateInfo
-        val hasConfirmedUpdate = existingInfo != null &&
-            existingInfo.isUpdateAvailable &&
-            AppUpdaterService.isStrictUpdateAvailable(
-                currentVersionName = installedVer.versionName,
-                currentVersionCode = installedVer.versionCode,
-                remoteVersionName = existingInfo.remoteVersionName,
-                remoteVersionCode = existingInfo.remoteVersionCode,
-                hasExplicitRemoteVersionCode = existingInfo.hasRemoteVersionCode
-            )
+
+        // If the admin currently has an active githubUpdatePush (even if user previously tapped Update Later),
+        // allow the user to open and install it manually right away.
+        val activePushInfo = appUpdaterService.evaluateAdminPushUpdate(
+            config = state.activeConfig,
+            panelEndpointUrl = state.remoteEndpointUrl,
+            ignoreDismissed = true
+        )
+        if (activePushInfo != null) {
+            _uiState.update {
+                it.copy(
+                    updater = it.updater.copy(
+                        installedVersionName = installedVer.versionName,
+                        installedVersionCode = installedVer.versionCode,
+                        updateInfo = activePushInfo,
+                        showDialog = true,
+                        isManualDialogOpen = true,
+                        checkError = null
+                    )
+                )
+            }
+            return
+        }
+
+        val existingInfo = state.updater.updateInfo
+        val hasConfirmedUpdate = AppUpdaterService.shouldDisplayUpdateInfo(
+            info = existingInfo,
+            installedVersionName = installedVer.versionName,
+            installedVersionCode = installedVer.versionCode,
+            dismissedPushId = state.updater.dismissedPushId,
+            ignoreDismissedPush = true
+        )
 
         _uiState.update {
             it.copy(
@@ -267,6 +301,7 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                     installedVersionName = installedVer.versionName,
                     installedVersionCode = installedVer.versionCode,
                     showDialog = hasConfirmedUpdate,
+                    isManualDialogOpen = hasConfirmedUpdate,
                     checkError = null
                 )
             )
@@ -278,14 +313,27 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissAppUpdaterDialog() {
         val currentUpdater = _uiState.value.updater
-        val isForced = currentUpdater.updateInfo?.forceUpdate == true && currentUpdater.updateInfo.isUpdateAvailable
+        val info = currentUpdater.updateInfo
+        val isForced = info?.forceUpdate == true && info.isUpdateAvailable
         val isDownloading = currentUpdater.downloadProgress is ApkDownloadProgress.Downloading
         if (isForced || isDownloading) return
+
+        // "Update Later": persist dismissed_push_id in SharedPreferences so this push stays suppressed
+        // until the admin pushes a new update message with a new pushId.
+        val pushIdToDismiss = info?.pushId?.trim().orEmpty()
+            .ifBlank { _uiState.value.activeConfig.githubUpdatePush.pushId.trim() }
+        if (pushIdToDismiss.isNotBlank() && (info?.isPushDriven == true || _uiState.value.activeConfig.githubUpdatePush.active)) {
+            appUpdaterService.saveDismissedPushId(pushIdToDismiss)
+            alertManager.cancelAppUpdateNotification()
+        }
+
         _uiState.update {
             it.copy(
                 updater = it.updater.copy(
                     showDialog = false,
-                    needsInstallPermissionPrompt = false
+                    isManualDialogOpen = false,
+                    needsInstallPermissionPrompt = false,
+                    dismissedPushId = if (pushIdToDismiss.isNotBlank()) pushIdToDismiss else it.updater.dismissedPushId
                 )
             )
         }
@@ -294,14 +342,74 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     fun dismissUpdateBanner() {
         val info = _uiState.value.updater.updateInfo ?: return
         if (info.forceUpdate) return
-        if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
+        if (info.isPushDriven && info.pushId.isNotBlank()) {
+            appUpdaterService.saveDismissedPushId(info.pushId)
+            alertManager.cancelAppUpdateNotification()
+        } else if (info.hasRemoteVersionCode && info.remoteVersionCode > 0L) {
             appUpdaterService.saveDismissedBannerVersionCode(info.remoteVersionCode)
         }
         _uiState.update {
             it.copy(
                 updater = it.updater.copy(
                     dismissedBannerVersion = "${info.remoteVersionName}_${info.remoteVersionCode}",
-                    dismissedBannerVersionCode = if (info.hasRemoteVersionCode) info.remoteVersionCode else it.updater.dismissedBannerVersionCode
+                    dismissedBannerVersionCode = if (info.hasRemoteVersionCode) info.remoteVersionCode else it.updater.dismissedBannerVersionCode,
+                    dismissedPushId = if (info.isPushDriven && info.pushId.isNotBlank()) info.pushId else it.updater.dismissedPushId
+                )
+            )
+        }
+    }
+
+    private fun evaluateGithubUpdatePush(config: RemoteAppConfig) {
+        val state = _uiState.value
+        val installedVer = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
+        val dismissedPushId = appUpdaterService.getDismissedPushId()
+
+        val pushInfo = appUpdaterService.evaluateAdminPushUpdate(
+            config = config,
+            panelEndpointUrl = state.remoteEndpointUrl,
+            ignoreDismissed = false
+        )
+
+        if (pushInfo == null) {
+            // Either push is inactive, pushId is empty, already dismissed via "Update Later", or already installed.
+            val currentInfo = state.updater.updateInfo
+            if (currentInfo == null || currentInfo.isPushDriven) {
+                alertManager.cancelAppUpdateNotification()
+                _uiState.update {
+                    it.copy(
+                        updater = it.updater.copy(
+                            installedVersionName = installedVer.versionName,
+                            installedVersionCode = installedVer.versionCode,
+                            dismissedPushId = dismissedPushId,
+                            updateInfo = if (currentInfo?.isPushDriven == true) null else currentInfo,
+                            showDialog = if (currentInfo?.isPushDriven == true) false else it.updater.showDialog,
+                            isManualDialogOpen = if (currentInfo?.isPushDriven == true) false else it.updater.isManualDialogOpen,
+                            downloadProgress = if (currentInfo?.isPushDriven == true) ApkDownloadProgress.Idle else it.updater.downloadProgress,
+                            needsInstallPermissionPrompt = if (currentInfo?.isPushDriven == true) false else it.updater.needsInstallPermissionPrompt
+                        )
+                    )
+                }
+            }
+            return
+        }
+
+        // Admin pushed an active update with a fresh pushId that is not dismissed and not installed yet
+        val lastNotifiedPushId = appUpdaterService.getLastNotifiedPushId()
+        if (pushInfo.pushId != lastNotifiedPushId) {
+            alertManager.postAppUpdateNotification(pushInfo)
+            appUpdaterService.saveLastNotifiedPushId(pushInfo.pushId)
+        }
+
+        _uiState.update {
+            it.copy(
+                updater = it.updater.copy(
+                    installedVersionName = installedVer.versionName,
+                    installedVersionCode = installedVer.versionCode,
+                    dismissedPushId = dismissedPushId,
+                    updateInfo = pushInfo,
+                    showDialog = true,
+                    isManualDialogOpen = false,
+                    checkError = null
                 )
             )
         }
@@ -365,7 +473,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                                     checkError = null,
                                     downloadProgress = ApkDownloadProgress.Idle,
                                     needsInstallPermissionPrompt = false,
-                                    showDialog = false
+                                    showDialog = false,
+                                    isManualDialogOpen = false
                                 ),
                                 snackbarMessage = if (userInitiated) {
                                     "You are already on the latest version (${installedVer.versionName})"
@@ -410,7 +519,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                                 isChecking = false,
                                 updateInfo = info,
                                 checkError = null,
-                                showDialog = if (shouldShowDialog) true else it.updater.showDialog
+                                showDialog = if (shouldShowDialog) true else it.updater.showDialog,
+                                isManualDialogOpen = if (shouldShowDialog && userInitiated) true else it.updater.isManualDialogOpen
                             )
                         )
                     }
@@ -422,7 +532,8 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
                             updater = it.updater.copy(
                                 isChecking = false,
                                 checkError = if (userInitiated) result.message else null,
-                                showDialog = false
+                                showDialog = false,
+                                isManualDialogOpen = false
                             ),
                             snackbarMessage = if (userInitiated) {
                                 "Update check failed: ${result.message}"
@@ -796,51 +907,49 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
     fun syncOnResume() {
         val current = _uiState.value
         val liveInstalled = appUpdaterService.syncInstalledVersionAndCleanupIfUpgraded()
+        val dismissedPushId = appUpdaterService.getDismissedPushId()
         val existingInfo = current.updater.updateInfo
-        val stillStrictlyNewer = existingInfo != null &&
-            existingInfo.isUpdateAvailable &&
-            AppUpdaterService.isStrictUpdateAvailable(
-                currentVersionName = liveInstalled.versionName,
-                currentVersionCode = liveInstalled.versionCode,
-                remoteVersionName = existingInfo.remoteVersionName,
-                remoteVersionCode = existingInfo.remoteVersionCode,
-                hasExplicitRemoteVersionCode = existingInfo.hasRemoteVersionCode
-            )
-        if (existingInfo != null && !stillStrictlyNewer) {
-            // Immediately clear any stale update banner, dialog, or OS notification once the updated APK is installed
+        val stillEligible = AppUpdaterService.shouldDisplayUpdateInfo(
+            info = existingInfo,
+            installedVersionName = liveInstalled.versionName,
+            installedVersionCode = liveInstalled.versionCode,
+            dismissedPushId = dismissedPushId
+        )
+        if (existingInfo != null && !stillEligible) {
+            // Immediately clear any stale update banner, dialog, or OS notification once installed or dismissed
             alertManager.cancelAppUpdateNotification()
             _uiState.update {
                 it.copy(
                     updater = it.updater.copy(
                         installedVersionName = liveInstalled.versionName,
                         installedVersionCode = liveInstalled.versionCode,
+                        dismissedPushId = dismissedPushId,
                         updateInfo = existingInfo.copy(isUpdateAvailable = false, forceUpdate = false),
                         showDialog = false,
+                        isManualDialogOpen = false,
                         downloadProgress = ApkDownloadProgress.Idle,
                         needsInstallPermissionPrompt = false
                     )
                 )
             }
         } else if (liveInstalled.versionCode != current.updater.installedVersionCode ||
-            liveInstalled.versionName != current.updater.installedVersionName
+            liveInstalled.versionName != current.updater.installedVersionName ||
+            dismissedPushId != current.updater.dismissedPushId
         ) {
             _uiState.update {
                 it.copy(
                     updater = it.updater.copy(
                         installedVersionName = liveInstalled.versionName,
-                        installedVersionCode = liveInstalled.versionCode
+                        installedVersionCode = liveInstalled.versionCode,
+                        dismissedPushId = dismissedPushId
                     )
                 )
             }
         }
 
         if (current.isBooting || current.isSwitchingRole || current.remoteEndpointUrl.isBlank()) return
+        // Always sync fresh no-cache live config from app-config.php on resume (evaluates githubUpdatePush cleanly)
         syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
-
-        val now = System.currentTimeMillis()
-        if (now - lastBackgroundUpdateCheckMillis >= 5 * 60 * 1000L) {
-            checkForAppUpdates(openDialogIfUpdateFound = true, userInitiated = false)
-        }
     }
 
     private fun restartAutoSyncPolling() {
@@ -931,6 +1040,9 @@ class WebPulseViewModel(application: Application) : AndroidViewModel(application
             alertManager.cancelEmergencyNotification()
             _uiState.update { it.copy(activeEmergencyPopup = null) }
         }
+
+        // 3. Evaluate Admin Push Update (`githubUpdatePush`) from live PHP panel config
+        evaluateGithubUpdatePush(config)
     }
 
     fun replayEmergencyVoice() {

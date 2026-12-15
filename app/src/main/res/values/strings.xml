@@ -34,7 +34,7 @@
     <string name="action_app_updater">App Updater</string>
     <string name="updater_title">App Updater</string>
     <string name="updater_update_now">Update Now</string>
-    <string name="updater_later">Later</string>
+    <string name="updater_later">Update Later</string>
     <string name="updater_check_now">Check for Updates</string>
     <string name="updater_open_release_page">Open Download Page</string>
     <string name="updater_up_to_date">You are running the latest version.</string>

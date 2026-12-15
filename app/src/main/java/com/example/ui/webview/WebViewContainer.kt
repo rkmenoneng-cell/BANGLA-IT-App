@@ -115,6 +115,9 @@ class WebViewController {
             webView?.clearHistory()
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
+            webView?.context?.let { ctx ->
+                com.example.BanglaItApplication.clearStaleWebViewVariationsSeeds(ctx)
+            }
             webView?.reload()
         }
     }

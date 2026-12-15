@@ -52,18 +52,18 @@ import java.util.Locale
 @Composable
 fun AppUpdateAvailableBanner(
     updateInfo: AppUpdateInfo,
+    dismissedPushId: String,
     onOpenUpdater: () -> Unit,
     onDismissBanner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val strictlyNewer = updateInfo.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
-        currentVersionName = updateInfo.installedVersionName,
-        currentVersionCode = updateInfo.installedVersionCode,
-        remoteVersionName = updateInfo.remoteVersionName,
-        remoteVersionCode = updateInfo.remoteVersionCode,
-        hasExplicitRemoteVersionCode = updateInfo.hasRemoteVersionCode
+    val canShow = AppUpdaterService.shouldDisplayUpdateInfo(
+        info = updateInfo,
+        installedVersionName = updateInfo.installedVersionName,
+        installedVersionCode = updateInfo.installedVersionCode,
+        dismissedPushId = dismissedPushId
     )
-    if (!strictlyNewer) return
+    if (!canShow) return
 
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
@@ -87,14 +87,14 @@ fun AppUpdateAvailableBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = stringResource(R.string.updater_new_version_banner_msg),
+                    text = updateInfo.pushMessage.ifBlank { stringResource(R.string.updater_new_version_banner_msg) },
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${updateInfo.formattedCurrentVersion()} → ${updateInfo.formattedNewVersion()}",
+                    text = "${updateInfo.installedVersionName} → ${updateInfo.formattedNewVersion()}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                     maxLines = 1,
@@ -142,16 +142,16 @@ fun AppUpdaterDialog(
     onOpenFallbackDownloadPage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Strictly never render the update dialog unless a genuine newer version exists
+    // Strictly never render the update dialog unless an eligible push or verified newer update exists
     val info = updateInfo ?: return
-    val isGenuineUpdate = info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
-        currentVersionName = installedVersionName,
-        currentVersionCode = installedVersionCode,
-        remoteVersionName = info.remoteVersionName,
-        remoteVersionCode = info.remoteVersionCode,
-        hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+    val isEligibleUpdate = AppUpdaterService.shouldDisplayUpdateInfo(
+        info = info,
+        installedVersionName = installedVersionName,
+        installedVersionCode = installedVersionCode,
+        dismissedPushId = "",
+        ignoreDismissedPush = true
     )
-    if (!isGenuineUpdate) return
+    if (!isEligibleUpdate) return
 
     val forceUpdate = info.forceUpdate
     val isDownloading = downloadProgress is ApkDownloadProgress.Downloading
@@ -205,9 +205,11 @@ fun AppUpdaterDialog(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = stringResource(R.string.updater_title),
+                                text = info.releaseTitle.ifBlank { stringResource(R.string.updater_title) },
                                 style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Text(
@@ -241,7 +243,7 @@ fun AppUpdaterDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = stringResource(R.string.updater_new_version_banner_msg),
+                            text = info.pushMessage.ifBlank { stringResource(R.string.updater_new_version_banner_msg) },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -254,7 +256,7 @@ fun AppUpdaterDialog(
                         val cleanInstalledName = AppUpdaterService.normalizeVersionName(installedVersionName)
                             .ifBlank { installedVersionName }
                         val cleanRemoteName = AppUpdaterService.normalizeVersionName(info.remoteVersionName)
-                            .ifBlank { info.remoteVersionName }
+                            .ifBlank { "Latest Release" }
 
                         VersionDetailRow(
                             label = "Current Installed Version:",

@@ -300,14 +300,13 @@ fun NotificationsPanelView(
             }
         }
 
-        // Strictly guarded App Update Card (shown ONLY when a genuinely newer version exists)
+        // Strictly guarded App Update Card (shown ONLY when an active non-dismissed admin push or verified newer release exists)
         val pendingAppUpdate = uiState.updater.updateInfo?.takeIf { info ->
-            info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
-                currentVersionName = uiState.updater.installedVersionName,
-                currentVersionCode = uiState.updater.installedVersionCode,
-                remoteVersionName = info.remoteVersionName,
-                remoteVersionCode = info.remoteVersionCode,
-                hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+            AppUpdaterService.shouldDisplayUpdateInfo(
+                info = info,
+                installedVersionName = uiState.updater.installedVersionName,
+                installedVersionCode = uiState.updater.installedVersionCode,
+                dismissedPushId = uiState.updater.dismissedPushId
             )
         }
         if (pendingAppUpdate != null) {
@@ -342,7 +341,7 @@ fun NotificationsPanelView(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ",
+                                text = pendingAppUpdate.pushMessage.ifBlank { "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ" },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )

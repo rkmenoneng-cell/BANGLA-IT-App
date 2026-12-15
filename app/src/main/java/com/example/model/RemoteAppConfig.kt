@@ -111,6 +111,7 @@ data class RemoteAppConfig(
     val releaseInfo: ReleaseNotesConfig = ReleaseNotesConfig(),
     val roleOnboarding: RoleOnboardingConfig = RoleOnboardingConfig(),
     val hybridAppUpdater: HybridAppUpdaterConfig = HybridAppUpdaterConfig(),
+    val githubUpdatePush: GithubUpdatePushConfig = GithubUpdatePushConfig(),
     val autoSyncSeconds: Int = 30
 ) {
     companion object {
@@ -379,7 +380,23 @@ data class HybridAppUpdaterConfig(
     val githubApiUrl: String = "https://api.github.com/repos/rkmenoneng-cell/BANGLA-IT-App/releases/latest",
     val fallbackDownloadPageUrl: String = "https://github.com/rkmenoneng-cell/BANGLA-IT-App/releases/latest",
     val forceUpdate: Boolean = false,
-    val autoCheckOnLaunch: Boolean = true
+    val autoCheckOnLaunch: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class GithubUpdatePushConfig(
+    val active: Boolean = false,
+    val pushId: String = "",
+    val versionName: String = "",
+    val versionCode: Int = 0,
+    val title: String = "",
+    val message: String = "",
+    val releaseNotes: String = "",
+    val highlights: List<String> = emptyList(),
+    val apkUrl: String = "",
+    val githubReleaseUrl: String = "https://github.com/rkmenoneng-cell/BANGLA-IT-App/releases/latest",
+    val pushedAt: String = "",
+    val forceUpdate: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

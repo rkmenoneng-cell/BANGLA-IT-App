@@ -240,6 +240,7 @@ fun DynamicAppShellScreen(
         if (config.maintenance.enabled) {
             MaintenanceScreen(
                 config = config,
+                cacheKeySalt = logoCacheSalt,
                 onCheckAgain = onSyncAndReboot,
                 onOpenStudio = onOpenStudio
             )
@@ -429,12 +430,12 @@ fun DynamicAppShellScreen(
                                                 )
                                                 DropdownMenuItem(
                                                     text = {
-                                                        val info = uiState.updater.updateInfo
-                                                        val updateReady = info != null &&
-                                                            info.isUpdateAvailable &&
-                                                            !(info.hasRemoteVersionCode &&
-                                                                info.remoteVersionCode > 0L &&
-                                                                uiState.updater.installedVersionCode >= info.remoteVersionCode)
+                                                        val updateReady = AppUpdaterService.shouldDisplayUpdateInfo(
+                                                            info = uiState.updater.updateInfo,
+                                                            installedVersionName = uiState.updater.installedVersionName,
+                                                            installedVersionCode = uiState.updater.installedVersionCode,
+                                                            dismissedPushId = uiState.updater.dismissedPushId
+                                                        )
                                                         val label = stringResource(R.string.action_app_updater)
                                                         Text(if (updateReady) "$label (NEW)" else label)
                                                     },
@@ -611,23 +612,24 @@ fun DynamicAppShellScreen(
                                     uiState.updater.dismissedBannerVersion == updateBannerKey ||
                                         (availableUpdate.hasRemoteVersionCode &&
                                             availableUpdate.remoteVersionCode > 0L &&
-                                            uiState.updater.dismissedBannerVersionCode >= availableUpdate.remoteVersionCode)
+                                            uiState.updater.dismissedBannerVersionCode >= availableUpdate.remoteVersionCode) ||
+                                        (availableUpdate.isPushDriven &&
+                                            availableUpdate.pushId.isNotBlank() &&
+                                            uiState.updater.dismissedPushId == availableUpdate.pushId)
                                     )
-                                val isStrictlyNewer = availableUpdate != null &&
-                                    availableUpdate.isUpdateAvailable &&
-                                    AppUpdaterService.isStrictUpdateAvailable(
-                                        currentVersionName = uiState.updater.installedVersionName,
-                                        currentVersionCode = uiState.updater.installedVersionCode,
-                                        remoteVersionName = availableUpdate.remoteVersionName,
-                                        remoteVersionCode = availableUpdate.remoteVersionCode,
-                                        hasExplicitRemoteVersionCode = availableUpdate.hasRemoteVersionCode
-                                    )
-                                val showUpdateBanner = isStrictlyNewer &&
+                                val isEligibleUpdate = AppUpdaterService.shouldDisplayUpdateInfo(
+                                    info = availableUpdate,
+                                    installedVersionName = uiState.updater.installedVersionName,
+                                    installedVersionCode = uiState.updater.installedVersionCode,
+                                    dismissedPushId = uiState.updater.dismissedPushId
+                                )
+                                val showUpdateBanner = isEligibleUpdate &&
                                     !uiState.updater.showDialog &&
                                     (availableUpdate!!.forceUpdate || !isBannerDismissed)
                                 if (showUpdateBanner && availableUpdate != null) {
                                     AppUpdateAvailableBanner(
                                         updateInfo = availableUpdate,
+                                        dismissedPushId = uiState.updater.dismissedPushId,
                                         onOpenUpdater = onOpenAppUpdater,
                                         onDismissBanner = onDismissUpdateBanner
                                     )
@@ -692,6 +694,7 @@ fun DynamicAppShellScreen(
                                         config = config,
                                         tabs = allTabs,
                                         columns = if (isWideScreen) (navConfig.gridColumns + 1).coerceAtMost(4) else navConfig.gridColumns,
+                                        cacheKeySalt = logoCacheSalt,
                                         onTabClick = handleTabSelection,
                                         modifier = Modifier
                                             .weight(1f)
@@ -743,12 +746,16 @@ fun DynamicAppShellScreen(
                             installedVersionLabel = "${uiState.updater.installedVersionName} (${uiState.updater.installedVersionCode})",
                             availableUpdateLabel = uiState.updater.updateInfo
                                 ?.takeIf { info ->
-                                    info.isUpdateAvailable && !(info.hasRemoteVersionCode &&
-                                        info.remoteVersionCode > 0L &&
-                                        uiState.updater.installedVersionCode >= info.remoteVersionCode)
+                                    AppUpdaterService.shouldDisplayUpdateInfo(
+                                        info = info,
+                                        installedVersionName = uiState.updater.installedVersionName,
+                                        installedVersionCode = uiState.updater.installedVersionCode,
+                                        dismissedPushId = uiState.updater.dismissedPushId
+                                    )
                                 }
                                 ?.formattedAvailableVersion()
                                 .orEmpty(),
+                            cacheKeySalt = logoCacheSalt,
                             lastSyncMillis = uiState.lastSyncEpochMillis,
                             unreadNotifications = uiState.unreadNotificationCount,
                             drawerTabs = drawerTabList,
@@ -826,6 +833,7 @@ private fun GridLauncherDashboard(
     config: RemoteAppConfig,
     tabs: List<TabItemConfig>,
     columns: Int,
+    cacheKeySalt: String,
     onTabClick: (Int, TabItemConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -855,7 +863,7 @@ private fun GridLauncherDashboard(
                         logoUrl = config.logoUrl,
                         size = 56.dp,
                         cornerRadius = 16.dp,
-                        cacheKeySalt = config.updatedAt
+                        cacheKeySalt = cacheKeySalt.ifBlank { config.updatedAt }
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1023,6 +1031,7 @@ private fun DynamicDrawerSheet(
     hasActiveRoleCredentials: Boolean,
     installedVersionLabel: String,
     availableUpdateLabel: String,
+    cacheKeySalt: String,
     lastSyncMillis: Long,
     unreadNotifications: Int,
     drawerTabs: List<TabItemConfig>,
@@ -1075,7 +1084,7 @@ private fun DynamicDrawerSheet(
                         logoUrl = config.logoUrl,
                         size = 56.dp,
                         cornerRadius = 16.dp,
-                        cacheKeySalt = config.updatedAt
+                        cacheKeySalt = cacheKeySalt.ifBlank { config.updatedAt }
                     )
                     Text(
                         text = config.appName,
@@ -1371,7 +1380,9 @@ private fun BrandedSplashOverlay(
                 text = if (isRebooting) {
                     stringResource(R.string.status_rebooting)
                 } else {
-                    config.splash.subtitle.ifBlank { stringResource(R.string.status_syncing) }
+                    config.splash.subtitle.ifBlank {
+                        config.tagline.ifBlank { stringResource(R.string.status_syncing) }
+                    }
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1390,6 +1401,7 @@ private fun BrandedSplashOverlay(
 @Composable
 private fun MaintenanceScreen(
     config: RemoteAppConfig,
+    cacheKeySalt: String = "",
     onCheckAgain: () -> Unit,
     onOpenStudio: () -> Unit
 ) {
@@ -1409,7 +1421,7 @@ private fun MaintenanceScreen(
                 logoUrl = config.logoUrl,
                 size = 64.dp,
                 cornerRadius = 18.dp,
-                cacheKeySalt = config.updatedAt
+                cacheKeySalt = cacheKeySalt.ifBlank { config.updatedAt }
             )
             Image(
                 painter = painterResource(id = R.drawable.img_status_artwork_1797267089124),

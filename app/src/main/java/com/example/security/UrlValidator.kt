@@ -3,6 +3,7 @@ package com.example.security
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import com.example.model.DrawerItemConfig
+import com.example.model.GithubUpdatePushConfig
 import com.example.model.HybridAppUpdaterConfig
 import com.example.model.IspToolsConfig
 import com.example.model.NativeToolAction
@@ -284,6 +285,27 @@ object UrlValidator {
             autoCheckOnLaunch = raw.hybridAppUpdater.autoCheckOnLaunch
         )
 
+        val safePushApkUrl = sanitizeHttpsUrl(raw.githubUpdatePush.apkUrl) ?: ""
+        val safePushReleaseUrl = sanitizeHttpsUrl(raw.githubUpdatePush.githubReleaseUrl)
+            ?: safeFallbackPage
+        val safeGithubUpdatePush = GithubUpdatePushConfig(
+            active = raw.githubUpdatePush.active,
+            pushId = raw.githubUpdatePush.pushId.trim().take(120),
+            versionName = raw.githubUpdatePush.versionName.trim().take(32),
+            versionCode = raw.githubUpdatePush.versionCode.coerceIn(0, 9999999),
+            title = raw.githubUpdatePush.title.trim().take(120),
+            message = raw.githubUpdatePush.message.trim().take(400),
+            releaseNotes = raw.githubUpdatePush.releaseNotes.trim().take(2000),
+            highlights = raw.githubUpdatePush.highlights
+                .map { it.trim().take(200) }
+                .filter { it.isNotBlank() }
+                .take(20),
+            apkUrl = safePushApkUrl,
+            githubReleaseUrl = safePushReleaseUrl,
+            pushedAt = raw.githubUpdatePush.pushedAt.trim().take(48),
+            forceUpdate = raw.githubUpdatePush.forceUpdate
+        )
+
         val safeAgentTenant = raw.roleOnboarding.agentTenantId
             .trim()
             .replace(Regex("[^a-zA-Z0-9_-]"), "")
@@ -344,6 +366,7 @@ object UrlValidator {
             releaseInfo = safeReleaseInfo,
             roleOnboarding = safeRoleOnboarding,
             hybridAppUpdater = safeHybridUpdater,
+            githubUpdatePush = safeGithubUpdatePush,
             autoSyncSeconds = clampedAutoSync
         )
     }

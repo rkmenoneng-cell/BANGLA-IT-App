@@ -1,6 +1,8 @@
 package com.example
 
+import android.app.ActivityManager
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -8,11 +10,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.NativeToolAction
+import com.example.security.UrlValidator
 import com.example.services.AppUpdaterService
 import com.example.services.EmergencyAlertManager
 import com.example.ui.studio.StudioScreen
@@ -38,6 +43,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            LaunchedEffect(uiState.activeConfig.appName, uiState.activeConfig.theme.primaryColor) {
+                applyDynamicTaskBranding(
+                    appName = uiState.activeConfig.appName,
+                    primaryColorHex = uiState.activeConfig.theme.primaryColor
+                )
+            }
 
             WebPulseTheme(themeConfig = uiState.activeConfig.theme) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -108,18 +120,18 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // In-App Update Popup: shown strictly ONLY when a genuinely newer version exists
+                    // Push-Controlled In-App Update Popup:
+                    // Appears automatically ONLY when githubUpdatePush.active == true, pushId is non-empty,
+                    // pushId != dismissed_push_id, and target version is not already installed (or on manual open).
                     val pendingUpdateInfo = uiState.updater.updateInfo
-                    val hasStrictNewerUpdate = pendingUpdateInfo != null &&
-                        pendingUpdateInfo.isUpdateAvailable &&
-                        AppUpdaterService.isStrictUpdateAvailable(
-                            currentVersionName = uiState.updater.installedVersionName,
-                            currentVersionCode = uiState.updater.installedVersionCode,
-                            remoteVersionName = pendingUpdateInfo.remoteVersionName,
-                            remoteVersionCode = pendingUpdateInfo.remoteVersionCode,
-                            hasExplicitRemoteVersionCode = pendingUpdateInfo.hasRemoteVersionCode
-                        )
-                    if (uiState.updater.showDialog && hasStrictNewerUpdate && !uiState.isBooting && !uiState.showRoleOnboarding) {
+                    val canShowUpdateDialog = AppUpdaterService.shouldDisplayUpdateInfo(
+                        info = pendingUpdateInfo,
+                        installedVersionName = uiState.updater.installedVersionName,
+                        installedVersionCode = uiState.updater.installedVersionCode,
+                        dismissedPushId = uiState.updater.dismissedPushId,
+                        ignoreDismissedPush = uiState.updater.isManualDialogOpen
+                    )
+                    if (uiState.updater.showDialog && canShowUpdateDialog && !uiState.isBooting && !uiState.showRoleOnboarding) {
                         AppUpdaterDialog(
                             config = uiState.activeConfig,
                             installedVersionName = uiState.updater.installedVersionName,
@@ -189,6 +201,37 @@ class MainActivity : ComponentActivity() {
             intent.getBooleanExtra(EmergencyAlertManager.EXTRA_OPEN_EMERGENCY, false) -> {
                 viewModel.syncFromRemoteServer(showRebootSplash = false, silentOnNoChange = true)
             }
+        }
+    }
+
+    private fun applyDynamicTaskBranding(appName: String, primaryColorHex: String) {
+        val label = appName.trim().ifBlank { getString(R.string.app_name) }
+        val primaryArgb = UrlValidator.parseHexColorOrNull(primaryColorHex)?.toArgb()
+        runCatching {
+            val desc = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    val builder = ActivityManager.TaskDescription.Builder().setLabel(label)
+                    if (primaryArgb != null) builder.setPrimaryColor(primaryArgb)
+                    builder.build()
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                    @Suppress("DEPRECATION")
+                    if (primaryArgb != null) {
+                        ActivityManager.TaskDescription(label, 0, primaryArgb)
+                    } else {
+                        ActivityManager.TaskDescription(label)
+                    }
+                }
+                else -> {
+                    @Suppress("DEPRECATION")
+                    if (primaryArgb != null) {
+                        ActivityManager.TaskDescription(label, null, primaryArgb)
+                    } else {
+                        ActivityManager.TaskDescription(label)
+                    }
+                }
+            }
+            setTaskDescription(desc)
         }
     }
 }

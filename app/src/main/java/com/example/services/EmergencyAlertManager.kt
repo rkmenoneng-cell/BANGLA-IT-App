@@ -187,14 +187,14 @@ class EmergencyAlertManager(private val context: Context) {
 
     fun postAppUpdateNotification(info: AppUpdateInfo) {
         if (!hasNotificationPermission()) return
-        val strictlyNewer = info.isUpdateAvailable && AppUpdaterService.isStrictUpdateAvailable(
-            currentVersionName = info.installedVersionName,
-            currentVersionCode = info.installedVersionCode,
-            remoteVersionName = info.remoteVersionName,
-            remoteVersionCode = info.remoteVersionCode,
-            hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+        val canNotify = AppUpdaterService.shouldDisplayUpdateInfo(
+            info = info,
+            installedVersionName = info.installedVersionName,
+            installedVersionCode = info.installedVersionCode,
+            dismissedPushId = "",
+            ignoreDismissedPush = true
         )
-        if (!strictlyNewer) return
+        if (!canNotify) return
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -212,14 +212,14 @@ class EmergencyAlertManager(private val context: Context) {
             .joinToString(" • ")
             .take(220)
 
-        val title = "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ"
+        val title = info.pushMessage.ifBlank { "নতুন ভার্সন এভেলেবল, ইউ ক্যান আপডেট নাউ" }
         val notification = NotificationCompat.Builder(context, CHANNEL_APP_UPDATE)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText("New Version: ${info.formattedNewVersion()} • $notesSnippet")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "Current Version: ${info.formattedCurrentVersion()}\nNew Version: ${info.formattedNewVersion()}\n$notesSnippet"
+                    "Current Installed Version: ${info.installedVersionName}\nNew Available Version: ${info.formattedNewVersion()}\n$notesSnippet"
                 )
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)

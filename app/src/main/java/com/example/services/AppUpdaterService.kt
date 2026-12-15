@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.data.DefaultControlServer
+import com.example.model.GithubUpdatePushConfig
 import com.example.model.HybridAppUpdaterConfig
 import com.example.model.ReleaseNotesConfig
 import com.example.model.RemoteAppConfig
@@ -48,19 +49,29 @@ data class AppUpdateInfo(
     val fallbackPageUrl: String,
     val sourceLabel: String,
     val forceUpdate: Boolean,
-    val checkedAtMillis: Long
+    val checkedAtMillis: Long,
+    val pushId: String = "",
+    val pushMessage: String = "",
+    val isPushDriven: Boolean = false
 ) {
     fun formattedCurrentVersion(): String = "$installedVersionName (Code: $installedVersionCode)"
 
-    fun formattedNewVersion(): String = if (remoteVersionCode > 0L) {
-        "$remoteVersionName (Code: $remoteVersionCode)"
-    } else {
-        remoteVersionName
+    fun formattedNewVersion(): String {
+        val cleanRemote = AppUpdaterService.normalizeVersionName(remoteVersionName)
+        return when {
+            cleanRemote.isNotBlank() && remoteVersionCode > 0L -> "$cleanRemote (Code: $remoteVersionCode)"
+            cleanRemote.isNotBlank() -> cleanRemote
+            else -> "Latest Release"
+        }
     }
 
     fun formattedInstalledVersion(): String = formattedCurrentVersion()
 
-    fun displayTagOrVersion(): String = releaseTagName.ifBlank { "v$remoteVersionName" }
+    fun displayTagOrVersion(): String = when {
+        releaseTagName.isNotBlank() -> releaseTagName
+        remoteVersionName.isNotBlank() -> "v${AppUpdaterService.normalizeVersionName(remoteVersionName)}"
+        else -> "New Update"
+    }
 
     fun formattedAvailableVersion(): String = formattedNewVersion()
 
@@ -135,6 +146,8 @@ class AppUpdaterService(private val context: Context) {
         private const val KEY_LAST_PROMPTED_VERSION_CODE = "last_prompted_version_code"
         private const val KEY_LAST_NOTIFIED_VERSION_CODE = "last_notified_version_code"
         private const val KEY_DISMISSED_BANNER_VERSION_CODE = "dismissed_banner_version_code"
+        private const val KEY_DISMISSED_PUSH_ID = "dismissed_push_id"
+        private const val KEY_LAST_NOTIFIED_PUSH_ID = "last_notified_push_id"
 
         private const val CACHE_UPDATES_SUBDIR = "updates"
         private const val LEGACY_CACHE_UPDATES_SUBDIR = "app_updates"
@@ -227,6 +240,87 @@ class AppUpdaterService(private val context: Context) {
                 remoteVersionCode > currentVersionCode
             } else {
                 true
+            }
+        }
+
+        /**
+         * Returns true if the version advertised by an admin `githubUpdatePush` is already installed
+         * on this device (matches or is older than the live PackageManager version).
+         */
+        fun isPushAlreadyInstalled(
+            installedVersionName: String,
+            installedVersionCode: Long,
+            pushVersionName: String,
+            pushVersionCode: Long
+        ): Boolean {
+            val normInstalled = normalizeVersionName(installedVersionName)
+            val normPush = normalizeVersionName(pushVersionName)
+
+            if (normPush.isNotBlank() && normInstalled.isNotBlank()) {
+                if (normInstalled.equals(normPush, ignoreCase = true)) return true
+                if (compareVersionSegments(normPush, normInstalled) <= 0) return true
+            }
+            if (pushVersionCode > 0L && pushVersionCode <= installedVersionCode) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Admin push update gate:
+         * Shows ONLY when `githubUpdatePush.active == true` AND `pushId` is non-empty AND
+         * `pushId != dismissed_push_id` (unless ignored for manual view) AND not already installed.
+         */
+        fun shouldShowAdminPush(
+            push: GithubUpdatePushConfig,
+            installedVersionName: String,
+            installedVersionCode: Long,
+            dismissedPushId: String,
+            ignoreDismissed: Boolean = false
+        ): Boolean {
+            if (!push.active) return false
+            val cleanPushId = push.pushId.trim()
+            if (cleanPushId.isBlank()) return false
+            if (!ignoreDismissed && cleanPushId == dismissedPushId.trim()) return false
+
+            val alreadyInstalled = isPushAlreadyInstalled(
+                installedVersionName = installedVersionName,
+                installedVersionCode = installedVersionCode,
+                pushVersionName = push.versionName,
+                pushVersionCode = push.versionCode.toLong()
+            )
+            return !alreadyInstalled
+        }
+
+        /**
+         * Unified UI visibility guard for update dialogs, banners, and notifications.
+         */
+        fun shouldDisplayUpdateInfo(
+            info: AppUpdateInfo?,
+            installedVersionName: String,
+            installedVersionCode: Long,
+            dismissedPushId: String,
+            ignoreDismissedPush: Boolean = false
+        ): Boolean {
+            if (info == null || !info.isUpdateAvailable) return false
+            return if (info.isPushDriven) {
+                val cleanPushId = info.pushId.trim()
+                if (cleanPushId.isBlank()) return false
+                if (!ignoreDismissedPush && cleanPushId == dismissedPushId.trim()) return false
+                !isPushAlreadyInstalled(
+                    installedVersionName = installedVersionName,
+                    installedVersionCode = installedVersionCode,
+                    pushVersionName = info.remoteVersionName,
+                    pushVersionCode = info.remoteVersionCode
+                )
+            } else {
+                isStrictUpdateAvailable(
+                    currentVersionName = installedVersionName,
+                    currentVersionCode = installedVersionCode,
+                    remoteVersionName = info.remoteVersionName,
+                    remoteVersionCode = info.remoteVersionCode,
+                    hasExplicitRemoteVersionCode = info.hasRemoteVersionCode
+                )
             }
         }
 
@@ -352,6 +446,104 @@ class AppUpdaterService(private val context: Context) {
     fun saveDismissedBannerVersionCode(versionCode: Long) {
         if (versionCode <= 0L) return
         prefs.edit().putLong(KEY_DISMISSED_BANNER_VERSION_CODE, versionCode).apply()
+    }
+
+    fun getDismissedPushId(): String = prefs.getString(KEY_DISMISSED_PUSH_ID, "")?.trim().orEmpty()
+
+    fun saveDismissedPushId(pushId: String) {
+        val clean = pushId.trim()
+        if (clean.isBlank()) return
+        prefs.edit().putString(KEY_DISMISSED_PUSH_ID, clean).apply()
+    }
+
+    fun getLastNotifiedPushId(): String = prefs.getString(KEY_LAST_NOTIFIED_PUSH_ID, "")?.trim().orEmpty()
+
+    fun saveLastNotifiedPushId(pushId: String) {
+        val clean = pushId.trim()
+        if (clean.isBlank()) return
+        prefs.edit().putString(KEY_LAST_NOTIFIED_PUSH_ID, clean).apply()
+    }
+
+    /**
+     * Evaluates the admin-controlled `githubUpdatePush` block from `app-config.php`.
+     * Returns an [AppUpdateInfo] ONLY when `active == true`, `pushId` is non-empty,
+     * `pushId != dismissed_push_id` (unless [ignoreDismissed] is true for manual taps),
+     * and the target version is not already installed.
+     */
+    fun evaluateAdminPushUpdate(
+        config: RemoteAppConfig,
+        panelEndpointUrl: String,
+        ignoreDismissed: Boolean = false
+    ): AppUpdateInfo? {
+        val installed = syncInstalledVersionAndCleanupIfUpgraded()
+        val push = config.githubUpdatePush
+        val dismissedId = getDismissedPushId()
+
+        val eligible = shouldShowAdminPush(
+            push = push,
+            installedVersionName = installed.versionName,
+            installedVersionCode = installed.versionCode,
+            dismissedPushId = dismissedId,
+            ignoreDismissed = ignoreDismissed
+        )
+        if (!eligible) {
+            if (isPushAlreadyInstalled(
+                    installedVersionName = installed.versionName,
+                    installedVersionCode = installed.versionCode,
+                    pushVersionName = push.versionName,
+                    pushVersionCode = push.versionCode.toLong()
+                )
+            ) {
+                clearDownloadedApks()
+            }
+            return null
+        }
+
+        val cleanRemoteName = normalizeVersionName(push.versionName)
+        val trustedApkUrl = push.apkUrl.takeIf { isTrustedApkDownloadUrl(it, panelEndpointUrl) }.orEmpty()
+        val releasePageUrl = UrlValidator.sanitizeHttpsUrl(push.githubReleaseUrl)
+            ?: UrlValidator.sanitizeHttpsUrl(config.hybridAppUpdater.fallbackDownloadPageUrl)
+            ?: DEFAULT_FALLBACK_PAGE_URL
+
+        val changelogLines = buildList {
+            push.highlights.map { it.trim() }.filter { it.isNotBlank() }.forEach { add(it) }
+            if (isEmpty() && push.releaseNotes.isNotBlank()) {
+                addAll(parseChangelogBullets(push.releaseNotes))
+            }
+            if (isEmpty()) {
+                add(DEFAULT_FALLBACK_CHANGELOG)
+            }
+        }
+
+        val apkName = if (trustedApkUrl.isNotBlank()) {
+            Uri.parse(trustedApkUrl).lastPathSegment.orEmpty().ifBlank { UPDATE_APK_FILENAME }
+        } else {
+            ""
+        }
+
+        return AppUpdateInfo(
+            isUpdateAvailable = true,
+            installedVersionName = installed.versionName,
+            installedVersionCode = installed.versionCode,
+            releaseTagName = if (cleanRemoteName.isNotBlank()) "v$cleanRemoteName" else "New Release",
+            remoteVersionName = cleanRemoteName,
+            remoteVersionCode = push.versionCode.toLong().coerceAtLeast(0L),
+            hasRemoteVersionCode = push.versionCode > 0,
+            releaseTitle = push.title.ifBlank { "${config.appName} Update" },
+            releaseNotes = push.releaseNotes.ifBlank { changelogLines.joinToString("\n") },
+            changelogItems = changelogLines,
+            publishedAt = push.pushedAt,
+            apkDownloadUrl = trustedApkUrl,
+            apkFileName = apkName,
+            apkSizeBytes = 0L,
+            fallbackPageUrl = releasePageUrl,
+            sourceLabel = "Admin Push Update",
+            forceUpdate = push.forceUpdate,
+            checkedAtMillis = System.currentTimeMillis(),
+            pushId = push.pushId.trim(),
+            pushMessage = push.message.trim(),
+            isPushDriven = true
+        )
     }
 
     private fun resolveUpdatesDirectory(): File {

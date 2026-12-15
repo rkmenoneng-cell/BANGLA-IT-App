@@ -40,6 +40,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,6 +55,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -107,9 +109,23 @@ fun IspToolScreen(
         else -> "ISP Diagnostics"
     }
 
+    val topBarBg = UrlValidator.parseHexColorOrNull(uiState.activeConfig.theme.topBarColor)
+        ?: MaterialTheme.colorScheme.surface
+    val topBarContentColor = if (topBarBg.luminance() > 0.45f) {
+        Color(0xFF0F172A)
+    } else {
+        Color.White
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = topBarBg,
+                    titleContentColor = topBarContentColor,
+                    navigationIconContentColor = topBarContentColor,
+                    actionIconContentColor = topBarContentColor
+                ),
                 title = { Text(screenTitle, style = MaterialTheme.typography.titleLarge) },
                 navigationIcon = {
                     IconButton(
